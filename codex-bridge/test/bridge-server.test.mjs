@@ -1,0 +1,332 @@
+import { describe, it, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { CodexRpcClient } from '../lib/codex-rpc.mjs';
+import { OpenCodeEventBus } from '../lib/event-bus.mjs';
+import { CodexBridgeRuntime } from '../lib/bridge-runtime.mjs';
+import { createBridgeHttpServer } from '../lib/http-server.mjs';
+
+const createFakeTransport = (handler) => {
+  let onMessage = null;
+  let onExit = null;
+  return {
+    send(line) {
+      const msg = JSON.parse(line);
+      handler(msg, (reply) => onMessage?.(JSON.stringify(reply)));
+    },
+    onMessage(fn) { onMessage = fn; },
+    onExit(fn) { onExit = fn; },
+    emitNotification(method, params) {
+      onMessage?.(JSON.stringify({ method, params }));
+    },
+    emitServerRequest(id, method, params) {
+      onMessage?.(JSON.stringify({ id, method, params }));
+    },
+    close() { onExit?.({ code: 0, signal: null }); },
+  };
+};
+
+describe('bridge-server integration', () => {
+  let server;
+  let eventBus;
+  let rpc;
+
+  afterEach(async () => {
+    eventBus?.close();
+    if (server) await new Promise((r) => server.close(r));
+    rpc?.close();
+  });
+
+  it('serves OpenCode 2.x endpoints, SSE stream, approvals, forms, and interrupt', async () => {
+    const rpcCalls = [];
+    const rpcReplies = [];
+    let transport;
+
+    transport = createFakeTransport((msg, reply) => {
+      if (msg.method) rpcCalls.push(msg.method);
+      if (!msg.method && msg.id !== undefined) {
+        rpcReplies.push(msg);
+        return;
+      }
+      switch (msg.method) {
+        case 'initialize':
+          reply({ id: msg.id, result: { codexHome: '/tmp/codex', userAgent: 'codexchamber' } });
+          break;
+        case 'modelProvider/list':
+          reply({ id: msg.id, result: { data: [{ id: 'openai', name: 'OpenAI' }], defaultProviderId: 'openai' } });
+          break;
+        case 'model/list':
+          reply({ id: msg.id, result: { data: [{ id: 'gpt-5', displayName: 'GPT-5', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] } });
+          break;
+        case 'config/read':
+          reply({ id: msg.id, result: { config: { model: 'gpt-5' } } });
+          break;
+        case 'thread/start':
+          reply({ id: msg.id, result: { thread: { id: 'thr_1', cwd: '/repo', createdAt: 1700000000, updatedAt: 1700000000 } } });
+          break;
+        case 'turn/start':
+          reply({ id: msg.id, result: { turn: { id: 'turn_1', status: 'inProgress', items: [] } } });
+          setImmediate(() => {
+            transport.emitNotification('turn/started', { threadId: 'thr_1', turn: { id: 'turn_1' } });
+            transport.emitNotification('item/started', { threadId: 'thr_1', item: { id: 'r_1', type: 'reasoning' } });
+            transport.emitNotification('item/reasoning/textDelta', { threadId: 'thr_1', itemId: 'r_1', delta: 'thinking...' });
+            transport.emitNotification('item/completed', { threadId: 'thr_1', item: { id: 'r_1', type: 'reasoning', content: ['thinking...'] } });
+            transport.emitNotification('item/started', { threadId: 'thr_1', item: { id: 't_1', type: 'commandExecution', command: 'ls' } });
+            transport.emitServerRequest(99, 'item/commandExecution/requestApproval', { threadId: 'thr_1', itemId: 't_1', command: 'ls' });
+            transport.emitServerRequest(100, 'item/tool/requestUserInput', { threadId: 'thr_1', itemId: 'u_1', isBlocking: true, questions: [{ id: 'q1', header: 'Env', question: 'Which env?' }] });
+            transport.emitNotification('item/agentMessage/delta', { threadId: 'thr_1', itemId: 'm_1', delta: 'Done!' });
+            transport.emitNotification('item/completed', { threadId: 'thr_1', item: { id: 'm_1', type: 'agentMessage', text: 'Done!' } });
+            transport.emitNotification('thread/tokenUsage/updated', { threadId: 'thr_1', tokenUsage: { total: { inputTokens: 10, outputTokens: 5, reasoningOutputTokens: 2, cachedInputTokens: 0 } } });
+            transport.emitNotification('turn/completed', { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed' } });
+          });
+          break;
+        case 'turn/interrupt':
+          reply({ id: msg.id, result: {} });
+          break;
+        default:
+          reply({ id: msg.id, result: {} });
+      }
+    });
+
+    rpc = new CodexRpcClient({ transport });
+    await rpc.start();
+    eventBus = new OpenCodeEventBus();
+    const runtime = new CodexBridgeRuntime({ rpc, eventBus, defaultDirectory: '/repo' });
+    server = createBridgeHttpServer({ runtime, eventBus, password: 'secret' });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+    const authHeaders = {
+      Authorization: `Basic ${Buffer.from('opencode:secret').toString('base64')}`,
+      'Content-Type': 'application/json',
+      'x-opencode-directory': encodeURIComponent('/repo'),
+    };
+
+    const unauth = await fetch(`${base}/api/info`);
+    assert.equal(unauth.status, 401);
+
+    const info = await fetch(`${base}/api/info`, { headers: authHeaders }).then((r) => r.json());
+    assert.equal(info.version, '2.6.6');
+
+    const plugins = await fetch(`${base}/api/plugin`, { headers: authHeaders }).then((r) => r.json());
+    assert.equal(plugins.data.length, 1);
+
+    // Connect SSE
+    const sseController = new AbortController();
+    const sseRes = await fetch(`${base}/api/event`, { headers: authHeaders, signal: sseController.signal });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    const receivedEvents = [];
+
+    const readLoop = (async () => {
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) !== -1) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const dataLine = block.split('\n').find((l) => l.startsWith('data:'));
+          if (dataLine) receivedEvents.push(JSON.parse(dataLine.slice(5).trim()));
+        }
+        if (receivedEvents.some((e) => e.type === 'session.execution.succeeded')) break;
+      }
+    })();
+
+    const created = await fetch(`${base}/api/session`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Test' }),
+    }).then((r) => r.json());
+    assert.equal(created.data.id, 'thr_1');
+
+    const promptRes = await fetch(`${base}/api/session/thr_1/prompt`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ id: 'msg_1', text: 'hello' }),
+    });
+    assert.equal(promptRes.status, 200);
+
+    await readLoop;
+    sseController.abort();
+
+    const types = receivedEvents.map((e) => e.type);
+    assert.ok(types.includes('server.connected'));
+    assert.ok(types.includes('session.execution.started'));
+    assert.ok(types.includes('session.step.first-token'));
+    assert.ok(types.includes('session.reasoning.delta'));
+    assert.ok(types.includes('session.text.delta'));
+    assert.ok(types.includes('permission.asked'));
+    assert.ok(types.includes('form.created'));
+    assert.ok(types.includes('session.usage.updated'));
+    assert.ok(types.includes('session.execution.succeeded'));
+
+    // Reply to permission and form
+    const permReply = await fetch(`${base}/api/session/thr_1/permission/per_99/reply`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ decision: 'once' }),
+    });
+    assert.equal(permReply.status, 204);
+
+    const formReply = await fetch(`${base}/api/session/thr_1/form/frm_100/reply`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ answer: { q1: 'prod' } }),
+    });
+    assert.equal(formReply.status, 204);
+
+    assert.deepEqual(rpcReplies.find((r) => r.id === 99)?.result, { decision: 'accept' });
+    assert.deepEqual(rpcReplies.find((r) => r.id === 100)?.result, { answers: { q1: { answers: ['prod'] } } });
+    assert.ok(rpcCalls.includes('turn/start'));
+  });
+});
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+describe('bridge-server Phase 2 routes', () => {
+  let server;
+  let eventBus;
+  let rpc;
+
+  afterEach(async () => {
+    eventBus?.close();
+    if (server) await new Promise((r) => server.close(r));
+    rpc?.close();
+  });
+
+  it('supports skills, MCP control, config write, revert, fork, compact, move, shell, command, and ephemeral generate', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-p2-'));
+    const skillDir = path.join(tmpDir, 'skills', 'deploy');
+    fs.mkdirSync(skillDir, { recursive: true });
+    const skillFile = path.join(skillDir, 'SKILL.md');
+    fs.writeFileSync(skillFile, '# Deploy Skill\nRun deploy.', 'utf8');
+
+    const rpcCalls = [];
+    let transport;
+
+    transport = createFakeTransport((msg, reply) => {
+      if (msg.method) rpcCalls.push({ method: msg.method, params: msg.params });
+      if (!msg.method && msg.id !== undefined) return;
+      switch (msg.method) {
+        case 'initialize':
+          reply({ id: msg.id, result: { codexHome: tmpDir, userAgent: 'codexchamber' } });
+          break;
+        case 'modelProvider/list':
+          reply({ id: msg.id, result: { data: [{ id: 'openai', name: 'OpenAI' }], defaultProviderId: 'openai' } });
+          break;
+        case 'model/list':
+          reply({ id: msg.id, result: { data: [{ id: 'gpt-5', displayName: 'GPT-5', isDefault: true }] } });
+          break;
+        case 'config/read':
+          reply({ id: msg.id, result: { config: { model: 'gpt-5' } } });
+          break;
+        case 'skills/list':
+          reply({ id: msg.id, result: { data: [{ cwd: tmpDir, skills: [{ name: 'deploy', description: 'Deploy', path: skillFile, scope: 'repo', enabled: true }] }] } });
+          break;
+        case 'thread/read':
+          reply({
+            id: msg.id,
+            result: {
+              thread: {
+                id: msg.params.threadId,
+                cwd: tmpDir,
+                createdAt: 1700000000,
+                updatedAt: 1700000000,
+                turns: [
+                  { id: 't1', status: 'completed', items: [{ type: 'userMessage', id: 'u1', clientId: 'msg_1', content: [{ type: 'text', text: 'first' }] }] },
+                  { id: 't2', status: 'completed', items: [{ type: 'userMessage', id: 'u2', clientId: 'msg_2', content: [{ type: 'text', text: 'second' }] }] },
+                ],
+              },
+            },
+          });
+          break;
+        case 'thread/start':
+          reply({ id: msg.id, result: { thread: { id: 'thr_eph_1', ephemeral: Boolean(msg.params.ephemeral), cwd: tmpDir, createdAt: 1700000000, updatedAt: 1700000000 } } });
+          break;
+        case 'turn/start':
+          reply({ id: msg.id, result: { turn: { id: 'turn_eph_1', status: 'inProgress', items: [] } } });
+          if (msg.params.threadId === 'thr_eph_1') {
+            setImmediate(() => {
+              transport.emitNotification('item/agentMessage/delta', { threadId: 'thr_eph_1', itemId: 'm_e', delta: 'Short Title' });
+              transport.emitNotification('item/completed', { threadId: 'thr_eph_1', item: { id: 'm_e', type: 'agentMessage', text: 'Short Title' } });
+              transport.emitNotification('turn/completed', { threadId: 'thr_eph_1', turn: { id: 'turn_eph_1', status: 'completed' } });
+            });
+          }
+          break;
+        case 'thread/fork':
+          reply({ id: msg.id, result: { thread: { id: 'thr_fork_1', cwd: tmpDir, createdAt: 1700000000, updatedAt: 1700000000 } } });
+          break;
+        case 'thread/shellCommand':
+          reply({ id: msg.id, result: { exitCode: 0, stdout: 'ok\n', stderr: '' } });
+          break;
+        default:
+          reply({ id: msg.id, result: {} });
+      }
+    });
+
+    rpc = new CodexRpcClient({ transport });
+    await rpc.start();
+    eventBus = new OpenCodeEventBus();
+    const runtime = new CodexBridgeRuntime({ rpc, eventBus, defaultDirectory: tmpDir });
+    server = createBridgeHttpServer({ runtime, eventBus });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+    const headers = { 'Content-Type': 'application/json', 'x-opencode-directory': encodeURIComponent(tmpDir) };
+
+    // 1. /openapi.json & ?types=image
+    const openapi = await fetch(`${base}/openapi.json`).then((r) => r.json());
+    assert.ok(openapi.paths['/api/session/{sessionID}/revert/conversation-only'].post);
+
+    const imgModels = await fetch(`${base}/api/model?types=image`, { headers }).then((r) => r.json());
+    assert.deepEqual(imgModels.data, []);
+
+    // 2. Skill file read & traversal guard
+    const skillBody = await fetch(`${base}/api/experimental/skill/deploy/file/SKILL.md`, { headers }).then((r) => r.text());
+    assert.ok(skillBody.includes('Deploy Skill'));
+    const traversal = await fetch(`${base}/api/experimental/skill/deploy/file/%2e%2e%2f%2e%2e%2fsecret.txt`, { headers });
+    assert.equal(traversal.status, 400);
+
+    // 3. MCP connect/disconnect & Config PATCH
+    assert.equal((await fetch(`${base}/api/experimental/mcp/fs/connect`, { method: 'POST', headers })).status, 204);
+    assert.equal((await fetch(`${base}/api/config`, { method: 'PATCH', headers, body: JSON.stringify({ model: 'openai/gpt-5' }) })).status, 204);
+    assert.ok(rpcCalls.some((c) => c.method === 'config/mcpServer/reload'));
+    assert.ok(rpcCalls.some((c) => c.method === 'config/value/write' && c.params.keyPath === 'model'));
+
+    // 4. Revert stage, 409 conflict on conversation-only, clear, and commit
+    assert.equal((await fetch(`${base}/api/session/thr_1/revert/stage`, { method: 'POST', headers, body: JSON.stringify({ messageID: 'msg_2' }) })).status, 200);
+    const conflict = await fetch(`${base}/api/session/thr_1/revert/conversation-only`, { method: 'POST', headers, body: JSON.stringify({ messageID: 'msg_2' }) });
+    assert.equal(conflict.status, 409);
+    assert.equal((await conflict.json()).code, 'openchamber:staged-file-revert');
+    assert.equal((await fetch(`${base}/api/session/thr_1/revert/commit`, { method: 'POST', headers })).status, 204);
+    assert.ok(rpcCalls.some((c) => c.method === 'thread/revert' && c.params.beforeTurnId === 't2'));
+
+    // 5. Fork with before boundary, compact, move, shell, command(review)
+    const forked = await fetch(`${base}/api/session/thr_1/fork`, { method: 'POST', headers, body: JSON.stringify({ before: 'msg_2' }) }).then((r) => r.json());
+    assert.equal(forked.data.id, 'thr_fork_1');
+    assert.ok(rpcCalls.some((c) => c.method === 'thread/fork' && c.params.lastTurnId === 't1'));
+
+    assert.equal((await fetch(`${base}/api/session/thr_1/compact`, { method: 'POST', headers, body: JSON.stringify({}) })).status, 204);
+    assert.equal((await fetch(`${base}/api/session/thr_1/move`, { method: 'POST', headers, body: JSON.stringify({ directory: tmpDir }) })).status, 204);
+    assert.equal((await fetch(`${base}/api/session/thr_1/shell`, { method: 'POST', headers, body: JSON.stringify({ command: 'echo ok' }) })).status, 204);
+    assert.equal((await fetch(`${base}/api/session/thr_1/command`, { method: 'POST', headers, body: JSON.stringify({ name: 'review', text: 'check' }) })).status, 204);
+    assert.ok(rpcCalls.some((c) => c.method === 'review/start'));
+
+    // 6. Ephemeral generate/text
+    const gen = await fetch(`${base}/api/experimental/generate/text`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ prompt: 'Name this session' }),
+    }).then((r) => r.json());
+    assert.equal(gen.text, 'Short Title');
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+});

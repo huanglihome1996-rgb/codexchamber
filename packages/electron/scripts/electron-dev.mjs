@@ -57,6 +57,12 @@ function spawnProcess(command, args, options = {}) {
 }
 
 function resolveBundledOpenCodeServerEnv() {
+  if (process.env.OPENCHAMBER_AGENT_RUNTIME !== 'opencode') {
+    const codexBridgeDir = path.join(repoRoot, 'codex-bridge');
+    if (fs.existsSync(path.join(codexBridgeDir, 'serve.mjs'))) {
+      return { OPENCHAMBER_BUNDLED_OPENCODE_SERVER_DIR: codexBridgeDir };
+    }
+  }
   const entry = path.join(bundledOpenCodeServerDir, 'serve.mjs');
   if (!fs.existsSync(entry)) {
     console.warn(

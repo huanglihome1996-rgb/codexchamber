@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { pathToFileURL } from 'node:url';
 import { createOpenCodeEnvRuntime } from './env-runtime.js';
-import { createLinuxMuslCheck, isSupportedBundledNodeVersion, resolvePackageBundledOpenCodeServerDir } from './bundled-opencode-server.js';
+import { createLinuxMuslCheck, isSupportedBundledNodeVersion, resolveCodexBridgeServerDir, resolvePackageBundledOpenCodeServerDir } from './bundled-opencode-server.js';
 
 const originalOpencodeBinary = process.env.OPENCODE_BINARY;
 const originalComSpec = process.env.ComSpec;
@@ -498,6 +498,46 @@ describe('OpenCode env runtime', () => {
 
     expect(runtime.resolveOpencodeCliPath()).toBe(explicitBinary);
     expect(state.resolvedOpencodeBinarySource).toBe('env');
+  });
+
+  it('resolves codex-bridge from explicit env, resourcesPath, and built web layout unless OPENCHAMBER_AGENT_RUNTIME=opencode', () => {
+    const prevRuntime = process.env.OPENCHAMBER_AGENT_RUNTIME;
+    const prevBridgeDir = process.env.OPENCHAMBER_CODEX_BRIDGE_DIR;
+    try {
+      delete process.env.OPENCHAMBER_AGENT_RUNTIME;
+      delete process.env.OPENCHAMBER_CODEX_BRIDGE_DIR;
+
+      const resourcesPath = createTempDir('openchamber-codex-res-');
+      const resBridge = path.join(resourcesPath, 'codex-bridge');
+      fs.mkdirSync(resBridge, { recursive: true });
+      fs.writeFileSync(path.join(resBridge, 'serve.mjs'), '');
+      expect(resolveCodexBridgeServerDir(resourcesPath)).toBe(resBridge);
+
+      const emptyRes = createTempDir('openchamber-codex-empty-res-');
+      expect(resolveCodexBridgeServerDir(emptyRes)).toBeNull();
+
+      const explicitDir = createTempDir('openchamber-codex-explicit-');
+      fs.writeFileSync(path.join(explicitDir, 'serve.mjs'), '');
+      process.env.OPENCHAMBER_CODEX_BRIDGE_DIR = explicitDir;
+      expect(resolveCodexBridgeServerDir(emptyRes)).toBe(explicitDir);
+
+      const root = createTempDir('openchamber-codex-web-');
+      const builtModuleDir = path.join(root, 'build', 'server', 'lib', 'opencode');
+      const builtBridgeDir = path.join(root, 'build', 'codex-bridge');
+      fs.mkdirSync(builtModuleDir, { recursive: true });
+      fs.mkdirSync(builtBridgeDir, { recursive: true });
+      fs.writeFileSync(path.join(builtBridgeDir, 'serve.mjs'), '');
+      delete process.env.OPENCHAMBER_CODEX_BRIDGE_DIR;
+      expect(resolveCodexBridgeServerDir(null, pathToFileURL(path.join(builtModuleDir, 'bundled-opencode-server.js')).href)).toBe(builtBridgeDir);
+
+      process.env.OPENCHAMBER_AGENT_RUNTIME = 'opencode';
+      expect(resolveCodexBridgeServerDir(resourcesPath)).toBeNull();
+    } finally {
+      if (prevRuntime === undefined) delete process.env.OPENCHAMBER_AGENT_RUNTIME;
+      else process.env.OPENCHAMBER_AGENT_RUNTIME = prevRuntime;
+      if (prevBridgeDir === undefined) delete process.env.OPENCHAMBER_CODEX_BRIDGE_DIR;
+      else process.env.OPENCHAMBER_CODEX_BRIDGE_DIR = prevBridgeDir;
+    }
   });
 
   it('resolves the web package bundled OpenCode server only from a built package layout', () => {

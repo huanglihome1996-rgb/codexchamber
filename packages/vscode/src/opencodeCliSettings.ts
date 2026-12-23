@@ -130,6 +130,20 @@ export function validateConfiguredOpencodeBinaryForManagedStart(): string | null
   throw createConfiguredOpencodeBinaryError(raw, normalized);
 }
 
+function resolveCodexBridgeShimPath(): string | null {
+  if (process.env.OPENCHAMBER_AGENT_RUNTIME === 'opencode') {
+    return null;
+  }
+  const shim = process.platform === 'win32' ? 'codex-opencode.cmd' : 'codex-opencode';
+  const isTest = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+  const candidates = [
+    process.env.OPENCHAMBER_CODEX_BRIDGE_DIR ? path.join(process.env.OPENCHAMBER_CODEX_BRIDGE_DIR, 'bin', shim) : null,
+    path.resolve(__dirname, '..', 'codex-bridge', 'bin', shim),
+    isTest ? null : path.resolve(__dirname, '..', '..', '..', 'codex-bridge', 'bin', shim),
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  return candidates.find((candidate) => isExecutable(candidate)) ?? null;
+}
+
 export function resolveOpencodeCliPath(): string | null {
   const pinned = readPinnedOpencodeBinary();
   if (pinned) {
@@ -180,5 +194,5 @@ export function resolveOpencodeCliPath(): string | null {
     }
   }
 
-  return resolveDetectedOpencodeCliPath();
+  return resolveCodexBridgeShimPath() ?? resolveDetectedOpencodeCliPath();
 }

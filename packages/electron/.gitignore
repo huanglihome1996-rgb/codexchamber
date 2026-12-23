@@ -10,6 +10,7 @@ resources/web-dist/
 resources/web-dist-staging-*/
 resources/sidecar/
 resources/opencode-server/
+resources/codex-bridge/
 resources/ripgrep/*
 !resources/ripgrep/.gitkeep
 .cache/

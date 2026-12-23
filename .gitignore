@@ -42,6 +42,7 @@ SECURITY_HARDENING_IMPLEMENTATION_PLAN.md
 
 # Build outputs
 packages/web/build/
+packages/vscode/codex-bridge/
 packages/web/server/built-in-extensions/
 packages/web/server/built-in-extensions.previous-*/
 packages/web/server/.builtin-build-*/

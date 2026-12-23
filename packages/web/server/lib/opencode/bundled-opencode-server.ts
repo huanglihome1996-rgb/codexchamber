@@ -224,10 +224,35 @@ export const resolvePackageBundledOpenCodeServerDir = (
   return isFile(path.join(candidate, ENTRY)) && isFile(path.join(candidate, MANIFEST)) ? candidate : null;
 };
 
+export const resolveCodexBridgeServerDir = (
+  resourcesPath?: string | null,
+  moduleUrl: string = import.meta.url,
+): string | null => {
+  if (process.env.OPENCHAMBER_AGENT_RUNTIME === 'opencode') return null;
+  const explicit = process.env.OPENCHAMBER_CODEX_BRIDGE_DIR?.trim();
+  if (explicit) {
+    return isFile(path.join(explicit, ENTRY)) ? explicit : null;
+  }
+  if (resourcesPath) {
+    const packaged = path.join(resourcesPath, 'codex-bridge');
+    return isFile(path.join(packaged, ENTRY)) ? packaged : null;
+  }
+  const moduleDir = path.dirname(fileURLToPath(moduleUrl));
+  const buildRoot = path.resolve(moduleDir, '..', '..', '..');
+  const candidates = [
+    path.basename(buildRoot) === 'build' ? path.join(buildRoot, 'codex-bridge') : null,
+    (!process.env.VITEST && process.env.NODE_ENV !== 'test')
+      ? path.resolve(moduleDir, '..', '..', '..', '..', '..', 'codex-bridge')
+      : null,
+  ].filter((dir): dir is string => Boolean(dir));
+  return candidates.find((dir) => isFile(path.join(dir, ENTRY))) ?? null;
+};
+
 export const defaultBundledOpenCodeServerDirectories = (
   resourcesPath?: string | null,
 ): Array<string | null | undefined> => [
   process.env.OPENCHAMBER_BUNDLED_OPENCODE_SERVER_DIR,
+  resolveCodexBridgeServerDir(resourcesPath),
   resourcesPath ? path.join(resourcesPath, 'opencode-server') : null,
   resolvePackageBundledOpenCodeServerDir(),
 ];

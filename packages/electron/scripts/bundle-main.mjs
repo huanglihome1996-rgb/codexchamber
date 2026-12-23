@@ -64,8 +64,8 @@ const { unbundledServerView } = await import('./server-build-view.mjs');
 const webServer = path.resolve(root, '../web/build/server');
 const sdkDist = path.resolve(root, '../sdk/dist');
 const server = await serverBuildHash({
-  roots: [webServer, sdkDist, path.join(root, 'resources', 'opencode-server')],
-  files: [path.resolve(root, '../../bun.lock'), path.join(root, 'scripts', 'bundle-web-server.mjs')],
+  roots: [webServer, sdkDist, path.join(root, 'resources', 'opencode-server'), path.resolve(root, '../../codex-bridge/lib')],
+  files: [path.resolve(root, '../../bun.lock'), path.join(root, 'scripts', 'bundle-web-server.mjs'), path.resolve(root, '../../codex-bridge/serve.mjs')],
   view: (relative, content, hashedRoot) => (hashedRoot === webServer ? unbundledServerView(relative, content) : content),
 });
 
