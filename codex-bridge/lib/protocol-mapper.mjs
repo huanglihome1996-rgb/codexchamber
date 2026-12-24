@@ -15,6 +15,9 @@ export const BUILTIN_AGENTS = [
     description: 'Default Codex agent with workspace tools',
     mode: 'primary',
     builtIn: true,
+    hidden: false,
+    request: { settings: {}, headers: {}, body: {} },
+    permissions: [],
   },
   {
     id: 'plan',
@@ -22,6 +25,9 @@ export const BUILTIN_AGENTS = [
     description: 'Read-only planning mode',
     mode: 'primary',
     builtIn: true,
+    hidden: false,
+    request: { settings: {}, headers: {}, body: {} },
+    permissions: [],
   },
 ];
 
@@ -53,6 +59,7 @@ export const mapProviders = (providerListResult) => {
     name: p.name || p.id,
     integrationID: p.id,
     activation: 'enabled',
+    package: p.package || '@ai-sdk/openai',
     source: 'builtin',
   }));
   if (mapped.length === 0) {
@@ -61,6 +68,7 @@ export const mapProviders = (providerListResult) => {
       name: 'OpenAI',
       integrationID: 'openai',
       activation: 'enabled',
+      package: '@ai-sdk/openai',
       source: 'builtin',
     });
   }
@@ -92,11 +100,14 @@ export const mapModels = (modelListResult, { providerID = 'openai', contextWindo
           context: contextWindow,
           output: 32_768,
         },
-        cost: {
+        time: {
+          released: typeof m.releasedAt === 'number' ? toMs(m.releasedAt) : Date.UTC(2025, 0, 1),
+        },
+        cost: [{
           input: 0,
           output: 0,
           cache: { read: 0, write: 0 },
-        },
+        }],
         variants: efforts.map((e) => ({
           id: e.reasoningEffort,
           name: e.reasoningEffort,
@@ -491,7 +502,21 @@ export const mapPromptFilesToCodexInputs = (files) => {
   if (!Array.isArray(files) || files.length === 0) return [];
   const inputs = [];
   for (const file of files) {
-    const uri = file?.uri;
+    if (typeof file?.data === 'string' && file.data) {
+      const mime = typeof file.mime === 'string' ? file.mime : '';
+      if (mime.startsWith('image/')) {
+        const url = file.data.startsWith('data:') ? file.data : `data:${mime};base64,${file.data}`;
+        inputs.push({ type: 'image', url });
+        continue;
+      }
+      if (mime.startsWith('text/')) {
+        const b64 = file.data.includes(',') ? file.data.slice(file.data.indexOf(',') + 1) : file.data;
+        const decoded = Buffer.from(b64, 'base64').toString('utf8');
+        inputs.push({ type: 'text', text: `[Attached file: ${file.name || 'file'}]\n${decoded}` });
+        continue;
+      }
+    }
+    const uri = file?.uri || (file?.source?.type === 'uri' ? file.source.uri : '');
     if (typeof uri !== 'string' || !uri) continue;
     if (uri.startsWith('data:image/') || /\.(png|jpe?g|gif|webp)$/i.test(file.name || uri)) {
       inputs.push({ type: 'image', url: uri });
@@ -556,20 +581,17 @@ export const mapSkillList = (skillsListRes) => {
 };
 
 export const mapMcpServerStatus = (entry) => {
-  let status = 'connected';
+  let status = { status: 'connected' };
   if (entry?.toolsError || entry?.runtimeStatus?.type === 'failed') {
-    status = 'failed';
-  } else if (
-    entry?.authStatus === 'notLoggedIn'
-    || entry?.runtimeStatus?.type === 'disabled'
-    || entry?.runtimeStatus?.type === 'stopped'
-  ) {
-    status = 'disconnected';
+    status = { status: 'failed', error: String(entry?.toolsError || 'MCP server failed') };
+  } else if (entry?.authStatus === 'notLoggedIn') {
+    status = { status: 'needs_auth', error: 'Authentication required' };
+  } else if (entry?.runtimeStatus?.type === 'disabled' || entry?.runtimeStatus?.type === 'stopped') {
+    status = { status: 'disabled' };
   }
   return {
     name: entry?.name || '',
     status,
-    ...(entry?.toolsError ? { error: String(entry.toolsError) } : {}),
     tools: entry?.tools && typeof entry.tools === 'object' ? Object.keys(entry.tools) : [],
   };
 };

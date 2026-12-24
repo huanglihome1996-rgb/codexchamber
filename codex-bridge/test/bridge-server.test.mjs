@@ -313,7 +313,7 @@ describe('bridge-server Phase 2 routes', () => {
     assert.equal(forked.data.id, 'thr_fork_1');
     assert.ok(rpcCalls.some((c) => c.method === 'thread/fork' && c.params.lastTurnId === 't1'));
 
-    assert.equal((await fetch(`${base}/api/session/thr_1/compact`, { method: 'POST', headers, body: JSON.stringify({}) })).status, 204);
+    assert.equal((await fetch(`${base}/api/session/thr_1/compact`, { method: 'POST', headers, body: JSON.stringify({}) })).status, 200);
     assert.equal((await fetch(`${base}/api/session/thr_1/move`, { method: 'POST', headers, body: JSON.stringify({ directory: tmpDir }) })).status, 204);
     assert.equal((await fetch(`${base}/api/session/thr_1/shell`, { method: 'POST', headers, body: JSON.stringify({ command: 'echo ok' }) })).status, 204);
     assert.equal((await fetch(`${base}/api/session/thr_1/command`, { method: 'POST', headers, body: JSON.stringify({ name: 'review', text: 'check' }) })).status, 204);
@@ -325,7 +325,46 @@ describe('bridge-server Phase 2 routes', () => {
       headers,
       body: JSON.stringify({ prompt: 'Name this session' }),
     }).then((r) => r.json());
-    assert.equal(gen.text, 'Short Title');
+    assert.equal(gen.data.text, 'Short Title');
+
+    // 7. Real @opencode/client 2.6.6 SDK contract check (when installed in monorepo)
+    const { OpenCode } = await import('@opencode/client');
+    const sdk = OpenCode.make({
+      baseUrl: base,
+      headers: { 'x-opencode-directory': encodeURIComponent(tmpDir) },
+    });
+    const modelsRes = await sdk.model.list();
+    assert.ok(Array.isArray(modelsRes.data) && modelsRes.data.length > 0);
+    assert.ok(Array.isArray(modelsRes.data[0].cost));
+    assert.ok(modelsRes.data[0].cost.find((e) => !e.tier));
+    assert.equal(typeof modelsRes.data[0].time.released, 'number');
+
+    const providersRes = await sdk.provider.list();
+    assert.ok(Array.isArray(providersRes.data) && typeof providersRes.data[0].package === 'string');
+
+    const agentsRes = await sdk.agent.list();
+    assert.ok(Array.isArray(agentsRes.data) && Array.isArray(agentsRes.data[0].permissions));
+
+    const creds = await sdk.credential.list();
+    assert.ok(Array.isArray(creds));
+
+    const automations = await sdk.experimental.automation.list();
+    assert.ok(Array.isArray(automations));
+
+    const limits = await sdk.experimental.usage.limits();
+    assert.equal(limits.data, null);
+
+    const stats = await sdk.experimental.session.stats();
+    assert.equal(stats.tools.mode, 'none');
+
+    const genSdk = await sdk.experimental.generate.text({ prompt: 'Name this session' });
+    assert.equal(genSdk.text, 'Short Title');
+
+    const diffSdk = await sdk.session.diff({ sessionID: 'thr_1' });
+    assert.ok(Array.isArray(diffSdk));
+
+    const inboxSdk = await sdk.session.inbox.list({ sessionID: 'thr_1' });
+    assert.ok(Array.isArray(inboxSdk));
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });

@@ -157,9 +157,9 @@ describe('protocol-mapper', () => {
     assert.equal(skills.length, 1);
     assert.equal(skills[0].id, 'deploy');
 
-    assert.equal(mapMcpServerStatus({ name: 'fs', tools: { read: {} } }).status, 'connected');
-    assert.equal(mapMcpServerStatus({ name: 'bad', toolsError: 'boom' }).status, 'failed');
-    assert.equal(mapMcpServerStatus({ name: 'off', authStatus: 'notLoggedIn' }).status, 'disconnected');
+    assert.deepEqual(mapMcpServerStatus({ name: 'fs', tools: { read: {} } }).status, { status: 'connected' });
+    assert.deepEqual(mapMcpServerStatus({ name: 'bad', toolsError: 'boom' }).status, { status: 'failed', error: 'boom' });
+    assert.deepEqual(mapMcpServerStatus({ name: 'off', authStatus: 'notLoggedIn' }).status, { status: 'needs_auth', error: 'Authentication required' });
   });
 
   it('maps token usage, approvals, and user input forms', () => {

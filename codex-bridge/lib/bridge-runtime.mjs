@@ -495,6 +495,8 @@ export class CodexBridgeRuntime {
   getInfo() {
     return {
       version: OPENCODE_COMPAT_VERSION,
+      pid: process.pid,
+      urls: [],
       paths: {
         tmp: os.tmpdir(),
         data: this.rpc.codexHome || os.tmpdir(),
@@ -646,7 +648,7 @@ export class CodexBridgeRuntime {
       canonical: dir,
       worktree: dir,
       vcs: 'git',
-      time: { created: now, updated: now },
+      time: { created: now, updated: now, active: now },
       sandboxes: [],
     }];
   }
@@ -661,7 +663,7 @@ export class CodexBridgeRuntime {
         canonical: dir,
         worktree: dir,
         vcs: 'git',
-        time: { created: Date.now(), updated: Date.now() },
+        time: { created: Date.now(), updated: Date.now(), active: Date.now() },
         sandboxes: [],
       },
     };
@@ -870,7 +872,18 @@ export class CodexBridgeRuntime {
       metadata: entry.metadata,
     }, { directory: this.#dirForSession(sessionID) });
 
-    return { id };
+    return {
+      id,
+      sessionID,
+      time: { created: entry.time.created },
+      type: 'synthetic',
+      delivery: 'queue',
+      payload: {
+        text: entry.text,
+        ...(entry.description ? { description: entry.description } : {}),
+        ...(entry.metadata ? { metadata: entry.metadata } : {}),
+      },
+    };
   }
 
   async #ensureThreadLoaded(sessionID, directory) {
@@ -936,7 +949,14 @@ export class CodexBridgeRuntime {
         item: { type: 'user', delivery, payload: { text: body.text || '', files: [] } },
       }, { directory: dir });
       this.eventBus.publish('session.inbox.delivered', { sessionID, inboxID: messageId }, { directory: dir });
-      return { id: messageId };
+      return {
+        id: messageId,
+        sessionID,
+        time: { created: Date.now() },
+        type: 'user',
+        delivery,
+        payload: { text: body.text || '' },
+      };
     }
 
     const isPlan = prefs.agent === 'plan';
@@ -957,7 +977,14 @@ export class CodexBridgeRuntime {
     }, { directory: dir });
     this.eventBus.publish('session.inbox.delivered', { sessionID, inboxID: messageId }, { directory: dir });
 
-    return { id: messageId };
+    return {
+      id: messageId,
+      sessionID,
+      time: { created: Date.now() },
+      type: 'user',
+      delivery,
+      payload: { text: body.text || '' },
+    };
   }
 
   async interruptSession(sessionID) {
@@ -982,6 +1009,14 @@ export class CodexBridgeRuntime {
       reason: 'manual',
     }, { directory: this.#dirForSession(sessionID) });
     await this.rpc.request('thread/compact/start', { threadId: sessionID });
+    return {
+      id: id || `cmp_${Date.now()}`,
+      sessionID,
+      time: { created: Date.now() },
+      type: 'compaction',
+      delivery: 'queue',
+      payload: {},
+    };
   }
 
   async forkSession(sessionID, { before } = {}) {
@@ -1139,6 +1174,41 @@ export class CodexBridgeRuntime {
 
   deleteSessionInstruction(sessionID, key) {
     this.sessionInstructions.get(sessionID)?.delete(key);
+  }
+
+  listSessionInstructions(sessionID) {
+    const map = this.sessionInstructions.get(sessionID);
+    if (!map) return [];
+    return [...map.entries()].map(([key, value]) => ({ key, value }));
+  }
+
+  getSessionStats() {
+    return {
+      range: { from: 0, to: Date.now() },
+      sessions: 0,
+      subagents: 0,
+      prompts: 0,
+      steps: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      cost: 0,
+      tools: { mode: 'none' },
+      activeDays: 0,
+      streak: 0,
+      activity: [],
+      models: [],
+    };
+  }
+
+  listSessionPermissions(sessionID) {
+    return [...this.pendingPermissions.values()]
+      .filter((p) => p.permission.sessionID === sessionID)
+      .map((p) => p.permission);
+  }
+
+  listSessionForms(sessionID) {
+    return [...this.pendingForms.values()]
+      .filter((f) => f.form.sessionID === sessionID)
+      .map((f) => f.form);
   }
 
   async generateText({ prompt, model, directory, timeoutMs = 45_000 } = {}) {

@@ -186,7 +186,7 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
         return;
       }
 
-      if (method === 'GET' && pathname === '/api/file/find') {
+      if (method === 'GET' && (pathname === '/api/file/find' || pathname === '/api/fs/find')) {
         const q = url.searchParams.get('query') || '';
         sendJson(res, 200, { location: loc, data: await runtime.findFiles(q, directory) });
         return;
@@ -223,7 +223,28 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
 
       if (method === 'POST' && pathname === '/api/experimental/generate/text') {
         const body = await readJsonBody(req);
-        sendJson(res, 200, await runtime.generateText({ ...body, directory }));
+        sendJson(res, 200, { data: await runtime.generateText({ ...body, directory }) });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/experimental/usage/limits') {
+        sendJson(res, 200, { location: loc, data: null });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/experimental/session/stats') {
+        sendJson(res, 200, { data: runtime.getSessionStats() });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/experimental/automation') {
+        sendJson(res, 200, { data: [] });
+        return;
+      }
+
+      const instrListMatch = pathname.match(/^\/api\/experimental\/session\/([^/]+)\/instructions\/entries$/);
+      if (instrListMatch && method === 'GET') {
+        sendJson(res, 200, { data: runtime.listSessionInstructions(decodeURIComponent(instrListMatch[1])) });
         return;
       }
 
@@ -244,8 +265,23 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
         }
       }
 
-      if (method === 'GET' && (pathname === '/api/integration' || pathname === '/api/credential' || pathname === '/api/shell')) {
-        sendJson(res, 200, pathname === '/api/credential' ? [] : { location: loc, data: [] });
+      if (method === 'GET' && (pathname === '/api/integration' || pathname === '/api/shell')) {
+        sendJson(res, 200, { location: loc, data: [] });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/credential') {
+        sendJson(res, 200, { data: [] });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/permission/saved') {
+        sendJson(res, 200, { data: [] });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/config/shell') {
+        sendJson(res, 200, []);
         return;
       }
 
@@ -357,17 +393,17 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
           return;
         }
         if (sub === 'inbox' && method === 'GET') {
-          sendJson(res, 200, []);
+          sendJson(res, 200, { data: [] });
           return;
         }
         if (sub === 'synthetic' && method === 'POST') {
           const body = await readJsonBody(req);
-          sendJson(res, 200, runtime.addSynthetic(sessionID, body));
+          sendJson(res, 200, { data: runtime.addSynthetic(sessionID, body) });
           return;
         }
         if (sub === 'prompt' && method === 'POST') {
           const body = await readJsonBody(req);
-          sendJson(res, 200, await runtime.sendPrompt(sessionID, body, directory));
+          sendJson(res, 200, { data: await runtime.sendPrompt(sessionID, body, directory) });
           return;
         }
         if (sub === 'interrupt' && method === 'POST') {
@@ -375,13 +411,12 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
           return;
         }
         if (sub === 'diff' && method === 'GET') {
-          sendJson(res, 200, runtime.getSessionDiff(sessionID));
+          sendJson(res, 200, { data: runtime.getSessionDiff(sessionID) });
           return;
         }
         if (sub === 'compact' && method === 'POST') {
           const body = await readJsonBody(req);
-          await runtime.compactSession(sessionID, body);
-          sendNoContent(res);
+          sendJson(res, 200, { data: await runtime.compactSession(sessionID, body) });
           return;
         }
         if (sub === 'fork' && method === 'POST') {
@@ -391,7 +426,7 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
         }
         if (sub === 'revert/stage' && method === 'POST') {
           const body = await readJsonBody(req);
-          sendJson(res, 200, runtime.stageRevert(sessionID, body));
+          sendJson(res, 200, { data: runtime.stageRevert(sessionID, body) });
           return;
         }
         if (sub === 'revert/conversation-only' && method === 'POST') {
@@ -401,7 +436,7 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
           else sendJson(res, 200, { data: revert });
           return;
         }
-        if (sub === 'revert/clear' && method === 'POST') {
+        if ((sub === 'revert/clear' && method === 'POST') || (sub === 'revert' && method === 'DELETE')) {
           runtime.clearRevert(sessionID);
           sendNoContent(res);
           return;
@@ -431,10 +466,21 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
         }
         if (sub === 'generate' && method === 'POST') {
           const body = await readJsonBody(req);
-          sendJson(res, 200, await runtime.generateText({ prompt: body.prompt, directory }));
+          const gen = await runtime.generateText({ prompt: body.prompt, directory });
+          sendJson(res, 200, {
+            data: {
+              ...gen,
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+              cost: 0,
+            },
+          });
           return;
         }
 
+        if (sub === 'permission' && method === 'GET') {
+          sendJson(res, 200, { data: runtime.listSessionPermissions(sessionID) });
+          return;
+        }
         const permGetMatch = sub.match(/^permission\/([^/]+)$/);
         if (permGetMatch && method === 'GET') {
           sendJson(res, 200, { data: runtime.getPermission(sessionID, decodeURIComponent(permGetMatch[1])) });
@@ -448,6 +494,10 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
           return;
         }
 
+        if (sub === 'form' && method === 'GET') {
+          sendJson(res, 200, { data: runtime.listSessionForms(sessionID) });
+          return;
+        }
         const formReplyMatch = sub.match(/^form\/([^/]+)\/reply$/);
         if (formReplyMatch && method === 'POST') {
           const body = await readJsonBody(req);
@@ -458,6 +508,12 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
         const formCancelMatch = sub.match(/^form\/([^/]+)\/cancel$/);
         if (formCancelMatch && method === 'POST') {
           runtime.cancelForm(sessionID, decodeURIComponent(formCancelMatch[1]));
+          sendNoContent(res);
+          return;
+        }
+        const formDeleteMatch = sub.match(/^form\/([^/]+)$/);
+        if (formDeleteMatch && method === 'DELETE') {
+          runtime.cancelForm(sessionID, decodeURIComponent(formDeleteMatch[1]));
           sendNoContent(res);
           return;
         }
