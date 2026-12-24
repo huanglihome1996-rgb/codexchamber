@@ -58,8 +58,101 @@ export class CodexBridgeRuntime {
     this.sessionInstructions = new Map();
     this.skillPathIndex = new Map();
     this.catalogCache = null;
+    this.sessionToThread = new Map();
+    this.threadToSession = new Map();
+    this.aliasesLoaded = false;
+    this.creatingWithClientId = 0;
+    this.deferredThreadStarted = new Map();
 
     this.#bindRpcEvents();
+  }
+
+  #aliasFilePath() {
+    const home = this.rpc?.codexHome;
+    if (!home || !fs.existsSync(home)) return null;
+    return path.join(home, 'codex-bridge-session-aliases.json');
+  }
+
+  #ensureAliasesLoaded() {
+    if (this.aliasesLoaded) return;
+    this.aliasesLoaded = true;
+    const filePath = this.#aliasFilePath();
+    if (!filePath) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        for (const [sessionID, threadId] of Object.entries(raw)) {
+          if (typeof sessionID === 'string' && typeof threadId === 'string') {
+            this.sessionToThread.set(sessionID, threadId);
+            this.threadToSession.set(threadId, sessionID);
+          }
+        }
+      }
+    } catch {
+      // Ignore missing or corrupt alias file
+    }
+  }
+
+  #persistAliases() {
+    const filePath = this.#aliasFilePath();
+    if (!filePath) return;
+    try {
+      fs.writeFileSync(filePath, JSON.stringify(Object.fromEntries(this.sessionToThread.entries())), 'utf8');
+    } catch {
+      // Ignore persistence errors
+    }
+  }
+
+  #bindSessionAlias(sessionID, threadId) {
+    if (!sessionID || !threadId || sessionID === threadId) return;
+    this.#ensureAliasesLoaded();
+    this.sessionToThread.set(sessionID, threadId);
+    this.threadToSession.set(threadId, sessionID);
+    this.#persistAliases();
+  }
+
+  #deleteSessionAlias(threadId) {
+    this.#ensureAliasesLoaded();
+    const sessionID = this.threadToSession.get(threadId);
+    if (!sessionID) return;
+    this.threadToSession.delete(threadId);
+    this.sessionToThread.delete(sessionID);
+    this.#persistAliases();
+  }
+
+  #toThreadId(sessionID) {
+    if (!sessionID) return sessionID;
+    this.#ensureAliasesLoaded();
+    return this.sessionToThread.get(sessionID) || sessionID;
+  }
+
+  #toSessionId(threadId) {
+    if (!threadId) return threadId;
+    this.#ensureAliasesLoaded();
+    return this.threadToSession.get(threadId) || threadId;
+  }
+
+  #emitSessionCreated(thread) {
+    const session = mapThreadToSession(thread, {
+      sessionID: this.#toSessionId(thread.id),
+      parentID: thread.parentThreadId ? this.#toSessionId(thread.parentThreadId) : undefined,
+      defaultProviderId: this.catalogCache?.defaultProviderId,
+      defaultModelId: this.catalogCache?.defaultModel?.id,
+      localState: this.sessionPrefs.get(thread.id),
+    });
+    const dir = normalizeDirectory(thread.cwd) || this.defaultDirectory;
+    this.eventBus.publish('session.created', {
+      sessionID: session.id,
+      projectID: session.projectID,
+      location: session.location,
+      slug: session.slug,
+      title: session.title,
+      agent: session.agent,
+      model: session.model,
+      version: OPENCODE_COMPAT_VERSION,
+      ...(session.parentID ? { parentID: session.parentID } : {}),
+      ...(session.metadata ? { metadata: session.metadata } : {}),
+    }, { directory: dir });
   }
 
   #getPrefs(sessionID) {
@@ -85,12 +178,14 @@ export class CodexBridgeRuntime {
   }
 
   #handleServerRequest(rpcId, method, params) {
+    const sessionID = this.#toSessionId(params.threadId);
     if (
       method === 'item/commandExecution/requestApproval'
       || method === 'item/fileChange/requestApproval'
       || method === 'item/permissions/requestApproval'
     ) {
       const mapped = mapApprovalToPermission(rpcId, method, params);
+      mapped.permission.sessionID = sessionID;
       this.pendingPermissions.set(mapped.requestID, mapped);
       const directory = this.#dirForSession(params.threadId);
       this.eventBus.publish('permission.asked', mapped.permission, { directory });
@@ -99,6 +194,7 @@ export class CodexBridgeRuntime {
 
     if (method === 'item/tool/requestUserInput') {
       const mapped = mapUserInputToForm(rpcId, params);
+      mapped.form.sessionID = sessionID;
       this.pendingForms.set(mapped.formID, mapped);
       const directory = this.#dirForSession(params.threadId);
       this.eventBus.publish('form.created', { form: mapped.form }, { directory });
@@ -148,30 +244,18 @@ export class CodexBridgeRuntime {
         this.loadedThreads.add(thread.id);
         const dir = normalizeDirectory(thread.cwd) || this.defaultDirectory;
         this.threadDirectories.set(thread.id, dir);
-        const session = mapThreadToSession(thread, {
-          defaultProviderId: this.catalogCache?.defaultProviderId,
-          defaultModelId: this.catalogCache?.defaultModel?.id,
-          localState: this.sessionPrefs.get(thread.id),
-        });
-        this.eventBus.publish('session.created', {
-          sessionID: session.id,
-          projectID: session.projectID,
-          location: session.location,
-          slug: session.slug,
-          title: session.title,
-          agent: session.agent,
-          model: session.model,
-          version: OPENCODE_COMPAT_VERSION,
-          ...(session.parentID ? { parentID: session.parentID } : {}),
-          ...(session.metadata ? { metadata: session.metadata } : {}),
-        }, { directory: dir });
+        if (this.creatingWithClientId > 0) {
+          this.deferredThreadStarted.set(thread.id, thread);
+          return;
+        }
+        this.#emitSessionCreated(thread);
         return;
       }
       case 'thread/name/updated': {
         const prefs = this.#getPrefs(params.threadId);
         if (params.threadName) prefs.title = params.threadName;
         this.eventBus.publish('session.renamed', {
-          sessionID: params.threadId,
+          sessionID: this.#toSessionId(params.threadId),
           title: params.threadName || '',
         }, { directory: this.#dirForSession(params.threadId) });
         return;
@@ -179,18 +263,20 @@ export class CodexBridgeRuntime {
       case 'thread/archived': {
         const prefs = this.#getPrefs(params.threadId);
         prefs.archived = Date.now();
-        this.eventBus.publish('session.archived', { sessionID: params.threadId }, { directory: this.#dirForSession(params.threadId) });
+        this.eventBus.publish('session.archived', { sessionID: this.#toSessionId(params.threadId) }, { directory: this.#dirForSession(params.threadId) });
         return;
       }
       case 'thread/unarchived': {
         const prefs = this.#getPrefs(params.threadId);
         delete prefs.archived;
-        this.eventBus.publish('session.unarchived', { sessionID: params.threadId }, { directory: this.#dirForSession(params.threadId) });
+        this.eventBus.publish('session.unarchived', { sessionID: this.#toSessionId(params.threadId) }, { directory: this.#dirForSession(params.threadId) });
         return;
       }
       case 'thread/deleted': {
+        const sessionID = this.#toSessionId(params.threadId);
         this.loadedThreads.delete(params.threadId);
-        this.eventBus.publish('session.deleted', { sessionID: params.threadId }, { directory: this.#dirForSession(params.threadId) });
+        this.#deleteSessionAlias(params.threadId);
+        this.eventBus.publish('session.deleted', { sessionID }, { directory: this.#dirForSession(params.threadId) });
         return;
       }
       case 'skills/changed': {
@@ -204,7 +290,7 @@ export class CodexBridgeRuntime {
       }
       case 'thread/compacted': {
         this.eventBus.publish('session.compaction.ended', {
-          sessionID: params.threadId,
+          sessionID: this.#toSessionId(params.threadId),
           reason: 'manual',
           text: 'Conversation compacted.',
         }, { directory: this.#dirForSession(params.threadId) });
@@ -214,7 +300,7 @@ export class CodexBridgeRuntime {
         const prefs = this.#getPrefs(params.threadId);
         if (prefs.revert) {
           delete prefs.revert;
-          this.eventBus.publish('session.revert.cleared', { sessionID: params.threadId }, { directory: this.#dirForSession(params.threadId) });
+          this.eventBus.publish('session.revert.cleared', { sessionID: this.#toSessionId(params.threadId) }, { directory: this.#dirForSession(params.threadId) });
         }
         return;
       }
@@ -223,7 +309,7 @@ export class CodexBridgeRuntime {
         const prefs = this.#getPrefs(params.threadId);
         prefs.tokens = tokens;
         this.eventBus.publish('session.usage.updated', {
-          sessionID: params.threadId,
+          sessionID: this.#toSessionId(params.threadId),
           cost: 0,
           tokens,
         }, { directory: this.#dirForSession(params.threadId) });
@@ -260,9 +346,10 @@ export class CodexBridgeRuntime {
           agent,
         });
 
-        this.eventBus.publish('session.execution.started', { sessionID: threadId }, { directory: dir });
+        const sessionID = this.#toSessionId(threadId);
+        this.eventBus.publish('session.execution.started', { sessionID }, { directory: dir });
         this.eventBus.publish('session.step.started', {
-          sessionID: threadId,
+          sessionID,
           assistantMessageID,
           started: startedAt,
           agent,
@@ -275,12 +362,13 @@ export class CodexBridgeRuntime {
         const item = params.item;
         if (!turnState || !item?.id) return;
         const dir = this.#dirForSession(params.threadId);
+        const sessionID = this.#toSessionId(params.threadId);
 
         if (item.type === 'agentMessage') {
           const ordinal = turnState.textOrdinal++;
           turnState.items.set(item.id, { kind: 'text', ordinal, text: '' });
           this.eventBus.publish('session.text.started', {
-            sessionID: params.threadId,
+            sessionID,
             assistantMessageID: turnState.assistantMessageID,
             ordinal,
           }, { directory: dir });
@@ -288,7 +376,7 @@ export class CodexBridgeRuntime {
           const ordinal = turnState.reasoningOrdinal++;
           turnState.items.set(item.id, { kind: 'reasoning', ordinal, text: '' });
           this.eventBus.publish('session.reasoning.started', {
-            sessionID: params.threadId,
+            sessionID,
             assistantMessageID: turnState.assistantMessageID,
             ordinal,
           }, { directory: dir });
@@ -296,13 +384,13 @@ export class CodexBridgeRuntime {
           const mapped = mapToolItem(item, { created: Date.now() });
           turnState.items.set(item.id, { kind: 'tool', name: mapped.name, output: '' });
           this.eventBus.publish('session.tool.input.started', {
-            sessionID: params.threadId,
+            sessionID,
             assistantMessageID: turnState.assistantMessageID,
             id: item.id,
             name: mapped.name,
           }, { directory: dir });
           this.eventBus.publish('session.tool.called', {
-            sessionID: params.threadId,
+            sessionID,
             assistantMessageID: turnState.assistantMessageID,
             id: item.id,
             name: mapped.name,
@@ -316,10 +404,11 @@ export class CodexBridgeRuntime {
         const turnState = this.activeTurns.get(params.threadId);
         if (!turnState) return;
         const dir = this.#dirForSession(params.threadId);
+        const sessionID = this.#toSessionId(params.threadId);
         if (!turnState.firstTokenEmitted) {
           turnState.firstTokenEmitted = true;
           this.eventBus.publish('session.step.first-token', {
-            sessionID: params.threadId,
+            sessionID,
             assistantMessageID: turnState.assistantMessageID,
           }, { directory: dir });
         }
@@ -329,7 +418,7 @@ export class CodexBridgeRuntime {
           itemState = { kind: 'text', ordinal, text: '' };
           turnState.items.set(params.itemId, itemState);
           this.eventBus.publish('session.text.started', {
-            sessionID: params.threadId,
+            sessionID,
             assistantMessageID: turnState.assistantMessageID,
             ordinal,
           }, { directory: dir });
@@ -337,7 +426,7 @@ export class CodexBridgeRuntime {
         const delta = params.delta || '';
         itemState.text += delta;
         this.eventBus.publish('session.text.delta', {
-          sessionID: params.threadId,
+          sessionID,
           assistantMessageID: turnState.assistantMessageID,
           ordinal: itemState.ordinal,
           delta,
@@ -349,10 +438,11 @@ export class CodexBridgeRuntime {
         const turnState = this.activeTurns.get(params.threadId);
         if (!turnState) return;
         const dir = this.#dirForSession(params.threadId);
+        const sessionID = this.#toSessionId(params.threadId);
         if (!turnState.firstTokenEmitted) {
           turnState.firstTokenEmitted = true;
           this.eventBus.publish('session.step.first-token', {
-            sessionID: params.threadId,
+            sessionID,
             assistantMessageID: turnState.assistantMessageID,
           }, { directory: dir });
         }
@@ -362,7 +452,7 @@ export class CodexBridgeRuntime {
           itemState = { kind: 'reasoning', ordinal, text: '' };
           turnState.items.set(params.itemId, itemState);
           this.eventBus.publish('session.reasoning.started', {
-            sessionID: params.threadId,
+            sessionID,
             assistantMessageID: turnState.assistantMessageID,
             ordinal,
           }, { directory: dir });
@@ -370,7 +460,7 @@ export class CodexBridgeRuntime {
         const delta = params.delta || '';
         itemState.text += delta;
         this.eventBus.publish('session.reasoning.delta', {
-          sessionID: params.threadId,
+          sessionID,
           assistantMessageID: turnState.assistantMessageID,
           ordinal: itemState.ordinal,
           delta,
@@ -385,7 +475,7 @@ export class CodexBridgeRuntime {
         if (itemState) {
           itemState.output = `${itemState.output || ''}${params.delta || ''}`;
           this.eventBus.publish('session.tool.progress', {
-            sessionID: params.threadId,
+            sessionID: this.#toSessionId(params.threadId),
             assistantMessageID: turnState.assistantMessageID,
             id: params.itemId,
             metadata: { output: itemState.output },
@@ -398,11 +488,12 @@ export class CodexBridgeRuntime {
         const item = params.item;
         if (!turnState || !item?.id) return;
         const dir = this.#dirForSession(params.threadId);
+        const sessionID = this.#toSessionId(params.threadId);
         const itemState = turnState.items.get(item.id);
 
         if (item.type === 'agentMessage' && itemState) {
           this.eventBus.publish('session.text.ended', {
-            sessionID: params.threadId,
+            sessionID,
             assistantMessageID: turnState.assistantMessageID,
             ordinal: itemState.ordinal,
             text: item.text ?? itemState.text,
@@ -413,7 +504,7 @@ export class CodexBridgeRuntime {
             ...(Array.isArray(item.content) ? item.content : []),
           ].filter(Boolean).join('\n') || itemState.text;
           this.eventBus.publish('session.reasoning.ended', {
-            sessionID: params.threadId,
+            sessionID,
             assistantMessageID: turnState.assistantMessageID,
             ordinal: itemState.ordinal,
             text: fullText,
@@ -422,7 +513,7 @@ export class CodexBridgeRuntime {
           const mapped = mapToolItem(item, { created: turnState.startedAt, completed: Date.now() });
           if (mapped.state.status === 'error') {
             this.eventBus.publish('session.tool.failed', {
-              sessionID: params.threadId,
+              sessionID,
               assistantMessageID: turnState.assistantMessageID,
               id: item.id,
               error: mapped.state.error,
@@ -432,7 +523,7 @@ export class CodexBridgeRuntime {
             }, { directory: dir });
           } else {
             this.eventBus.publish('session.tool.success', {
-              sessionID: params.threadId,
+              sessionID,
               assistantMessageID: turnState.assistantMessageID,
               id: item.id,
               content: mapped.state.content || [],
@@ -447,6 +538,7 @@ export class CodexBridgeRuntime {
         const turnState = this.activeTurns.get(params.threadId);
         this.activeTurns.delete(params.threadId);
         const dir = this.#dirForSession(params.threadId);
+        const sessionID = this.#toSessionId(params.threadId);
         const turn = params.turn || {};
         const status = turn.status;
         const prefs = this.sessionPrefs.get(params.threadId);
@@ -455,7 +547,7 @@ export class CodexBridgeRuntime {
         if (turnState) {
           if (status === 'failed') {
             this.eventBus.publish('session.step.failed', {
-              sessionID: params.threadId,
+              sessionID,
               assistantMessageID: turnState.assistantMessageID,
               finish: 'error',
               error: { type: 'provider', message: turn.error?.message || 'Turn failed' },
@@ -464,7 +556,7 @@ export class CodexBridgeRuntime {
             }, { directory: dir });
           } else {
             this.eventBus.publish('session.step.ended', {
-              sessionID: params.threadId,
+              sessionID,
               assistantMessageID: turnState.assistantMessageID,
               finish: status === 'interrupted' ? 'unknown' : 'stop',
               cost: 0,
@@ -475,17 +567,17 @@ export class CodexBridgeRuntime {
 
         if (status === 'failed') {
           this.eventBus.publish('session.execution.failed', {
-            sessionID: params.threadId,
+            sessionID,
             error: { type: 'provider', message: turn.error?.message || 'Turn failed' },
           }, { directory: dir });
         } else if (status === 'interrupted') {
           this.eventBus.publish('session.execution.interrupted', {
-            sessionID: params.threadId,
+            sessionID,
             reason: 'user',
           }, { directory: dir });
         } else {
           this.eventBus.publish('session.execution.succeeded', {
-            sessionID: params.threadId,
+            sessionID,
           }, { directory: dir });
         }
       }
@@ -695,6 +787,8 @@ export class CodexBridgeRuntime {
     const sessions = threads.map((t) => {
       if (t.cwd) this.threadDirectories.set(t.id, normalizeDirectory(t.cwd));
       return mapThreadToSession(t, {
+        sessionID: this.#toSessionId(t.id),
+        parentID: t.parentThreadId ? this.#toSessionId(t.parentThreadId) : undefined,
         defaultProviderId: catalog.defaultProviderId,
         defaultModelId: catalog.defaultModel?.id,
         localState: this.sessionPrefs.get(t.id),
@@ -709,7 +803,7 @@ export class CodexBridgeRuntime {
   getActiveSessions() {
     const active = {};
     for (const threadId of this.activeTurns.keys()) {
-      active[threadId] = { type: 'running' };
+      active[this.#toSessionId(threadId)] = { type: 'running' };
     }
     return active;
   }
@@ -719,11 +813,23 @@ export class CodexBridgeRuntime {
     const cwd = normalizeDirectory(body?.location?.directory || directory) || this.defaultDirectory;
     const modelId = body?.model?.id || catalog.defaultModel?.id;
     const providerId = body?.model?.providerID || catalog.defaultProviderId;
-    const res = await this.rpc.request('thread/start', {
-      cwd,
-      ...(modelId ? { model: modelId } : {}),
-      ...(providerId ? { modelProvider: providerId } : {}),
-    });
+    const requestedId = typeof body?.id === 'string' && body.id.trim() ? body.id.trim() : null;
+
+    if (requestedId) this.creatingWithClientId += 1;
+    let res;
+    try {
+      res = await this.rpc.request('thread/start', {
+        cwd,
+        ...(modelId ? { model: modelId } : {}),
+        ...(providerId ? { modelProvider: providerId } : {}),
+      });
+      if (requestedId && res?.thread?.id) {
+        this.#bindSessionAlias(requestedId, res.thread.id);
+      }
+    } finally {
+      if (requestedId) this.creatingWithClientId = Math.max(0, this.creatingWithClientId - 1);
+    }
+
     const thread = res?.thread;
     if (!thread?.id) throw new BridgeHttpError(500, 'UnknownError', 'Failed to create Codex thread');
 
@@ -735,7 +841,20 @@ export class CodexBridgeRuntime {
     if (body?.model) prefs.model = body.model;
     if (body?.metadata) prefs.metadata = body.metadata;
 
+    if (this.deferredThreadStarted.has(thread.id)) {
+      this.deferredThreadStarted.delete(thread.id);
+      this.#emitSessionCreated(thread);
+    }
+    if (this.creatingWithClientId === 0 && this.deferredThreadStarted.size > 0) {
+      for (const deferred of this.deferredThreadStarted.values()) {
+        this.#emitSessionCreated(deferred);
+      }
+      this.deferredThreadStarted.clear();
+    }
+
     return mapThreadToSession(thread, {
+      sessionID: this.#toSessionId(thread.id),
+      parentID: thread.parentThreadId ? this.#toSessionId(thread.parentThreadId) : undefined,
       defaultProviderId: catalog.defaultProviderId,
       defaultModelId: catalog.defaultModel?.id,
       localState: prefs,
@@ -743,10 +862,11 @@ export class CodexBridgeRuntime {
   }
 
   async getSession(sessionID) {
+    const threadId = this.#toThreadId(sessionID);
     const catalog = this.catalogCache || await this.getCatalog();
     let res;
     try {
-      res = await this.rpc.request('thread/read', { threadId: sessionID, includeTurns: false });
+      res = await this.rpc.request('thread/read', { threadId, includeTurns: false });
     } catch (error) {
       throw new BridgeHttpError(404, 'SessionNotFoundError', error.message || 'Session not found');
     }
@@ -754,6 +874,8 @@ export class CodexBridgeRuntime {
     if (!thread) throw new BridgeHttpError(404, 'SessionNotFoundError', 'Session not found');
     if (thread.cwd) this.threadDirectories.set(thread.id, normalizeDirectory(thread.cwd));
     return mapThreadToSession(thread, {
+      sessionID: this.#toSessionId(thread.id),
+      parentID: thread.parentThreadId ? this.#toSessionId(thread.parentThreadId) : undefined,
       defaultProviderId: catalog.defaultProviderId,
       defaultModelId: catalog.defaultModel?.id,
       localState: this.sessionPrefs.get(thread.id),
@@ -761,81 +883,95 @@ export class CodexBridgeRuntime {
   }
 
   async updateSession(sessionID, body = {}) {
-    const prefs = this.#getPrefs(sessionID);
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
+    const prefs = this.#getPrefs(threadId);
     if (typeof body.title === 'string') {
       prefs.title = body.title;
-      await this.rpc.request('thread/name/set', { threadId: sessionID, name: body.title }).catch(() => {});
-      this.eventBus.publish('session.renamed', { sessionID, title: body.title }, { directory: this.#dirForSession(sessionID) });
+      await this.rpc.request('thread/name/set', { threadId, name: body.title }).catch(() => {});
+      this.eventBus.publish('session.renamed', { sessionID: extId, title: body.title }, { directory: this.#dirForSession(threadId) });
     }
     if (body.metadata !== undefined) {
       prefs.metadata = body.metadata;
-      this.eventBus.publish('session.metadata.updated', { sessionID, metadata: body.metadata }, { directory: this.#dirForSession(sessionID) });
+      this.eventBus.publish('session.metadata.updated', { sessionID: extId, metadata: body.metadata }, { directory: this.#dirForSession(threadId) });
     }
   }
 
   async deleteSession(sessionID) {
-    await this.rpc.request('thread/delete', { threadId: sessionID });
-    this.loadedThreads.delete(sessionID);
-    this.eventBus.publish('session.deleted', { sessionID }, { directory: this.#dirForSession(sessionID) });
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
+    await this.rpc.request('thread/delete', { threadId });
+    this.loadedThreads.delete(threadId);
+    this.#deleteSessionAlias(threadId);
+    this.eventBus.publish('session.deleted', { sessionID: extId }, { directory: this.#dirForSession(threadId) });
   }
 
   async archiveSession(sessionID, archived) {
-    const prefs = this.#getPrefs(sessionID);
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
+    const prefs = this.#getPrefs(threadId);
     if (archived) {
-      await this.rpc.request('thread/archive', { threadId: sessionID });
+      await this.rpc.request('thread/archive', { threadId });
       prefs.archived = Date.now();
-      this.eventBus.publish('session.archived', { sessionID }, { directory: this.#dirForSession(sessionID) });
+      this.eventBus.publish('session.archived', { sessionID: extId }, { directory: this.#dirForSession(threadId) });
     } else {
-      await this.rpc.request('thread/unarchive', { threadId: sessionID });
+      await this.rpc.request('thread/unarchive', { threadId });
       delete prefs.archived;
-      this.eventBus.publish('session.unarchived', { sessionID }, { directory: this.#dirForSession(sessionID) });
+      this.eventBus.publish('session.unarchived', { sessionID: extId }, { directory: this.#dirForSession(threadId) });
     }
   }
 
   viewSession(sessionID, idle) {
-    const prefs = this.#getPrefs(sessionID);
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
+    const prefs = this.#getPrefs(threadId);
     prefs.viewed = idle;
-    this.eventBus.publish('session.viewed', { sessionID, idle }, { directory: this.#dirForSession(sessionID) });
+    this.eventBus.publish('session.viewed', { sessionID: extId, idle }, { directory: this.#dirForSession(threadId) });
   }
 
   switchSessionModel(sessionID, model) {
-    const prefs = this.#getPrefs(sessionID);
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
+    const prefs = this.#getPrefs(threadId);
     const previous = prefs.model;
     prefs.model = model;
     this.eventBus.publish('session.model.selected', {
-      sessionID,
+      sessionID: extId,
       model,
       ...(previous ? { previous } : {}),
-    }, { directory: this.#dirForSession(sessionID) });
+    }, { directory: this.#dirForSession(threadId) });
   }
 
   switchSessionAgent(sessionID, agent) {
-    const prefs = this.#getPrefs(sessionID);
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
+    const prefs = this.#getPrefs(threadId);
     const previous = prefs.agent;
     prefs.agent = agent;
     this.eventBus.publish('session.agent.selected', {
-      sessionID,
+      sessionID: extId,
       agent,
       ...(previous ? { previous } : {}),
-    }, { directory: this.#dirForSession(sessionID) });
+    }, { directory: this.#dirForSession(threadId) });
   }
 
   async getSessionMessages(sessionID) {
+    const threadId = this.#toThreadId(sessionID);
     const catalog = this.catalogCache || await this.getCatalog();
     let res;
     try {
-      res = await this.rpc.request('thread/read', { threadId: sessionID, includeTurns: true });
+      res = await this.rpc.request('thread/read', { threadId, includeTurns: true });
     } catch (error) {
       throw new BridgeHttpError(404, 'SessionNotFoundError', error.message || 'Session not found');
     }
     const thread = res?.thread;
     if (!thread) throw new BridgeHttpError(404, 'SessionNotFoundError', 'Session not found');
-    const prefs = this.sessionPrefs.get(sessionID) || {};
+    const prefs = this.sessionPrefs.get(threadId) || {};
     const messages = mapTurnsToMessages(thread, {
       defaultProviderId: catalog.defaultProviderId,
       defaultModelId: catalog.defaultModel?.id,
       agent: prefs.agent || 'build',
-      syntheticMessages: this.syntheticHistory.get(sessionID) || [],
+      syntheticMessages: this.syntheticHistory.get(threadId) || [],
     });
     return { data: messages, cursor: {} };
   }
@@ -848,6 +984,8 @@ export class CodexBridgeRuntime {
   }
 
   addSynthetic(sessionID, body = {}) {
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
     const id = body.id || `syn_${Date.now()}`;
     const entry = {
       id,
@@ -857,24 +995,24 @@ export class CodexBridgeRuntime {
       ...(body.description ? { description: body.description } : {}),
       ...(body.metadata ? { metadata: body.metadata } : {}),
     };
-    const pending = this.pendingSynthetic.get(sessionID) || [];
+    const pending = this.pendingSynthetic.get(threadId) || [];
     pending.push(entry);
-    this.pendingSynthetic.set(sessionID, pending);
+    this.pendingSynthetic.set(threadId, pending);
 
-    const history = this.syntheticHistory.get(sessionID) || [];
+    const history = this.syntheticHistory.get(threadId) || [];
     history.push(entry);
-    this.syntheticHistory.set(sessionID, history);
+    this.syntheticHistory.set(threadId, history);
 
     this.eventBus.publish('session.synthetic', {
-      sessionID,
+      sessionID: extId,
       text: entry.text,
       description: entry.description,
       metadata: entry.metadata,
-    }, { directory: this.#dirForSession(sessionID) });
+    }, { directory: this.#dirForSession(threadId) });
 
     return {
       id,
-      sessionID,
+      sessionID: extId,
       time: { created: entry.time.created },
       type: 'synthetic',
       delivery: 'queue',
@@ -886,26 +1024,28 @@ export class CodexBridgeRuntime {
     };
   }
 
-  async #ensureThreadLoaded(sessionID, directory) {
-    if (this.loadedThreads.has(sessionID)) return;
+  async #ensureThreadLoaded(threadId, directory) {
+    if (this.loadedThreads.has(threadId)) return;
     await this.rpc.request('thread/resume', {
-      threadId: sessionID,
+      threadId,
       ...(directory ? { cwd: normalizeDirectory(directory) } : {}),
       excludeTurns: true,
     });
-    this.loadedThreads.add(sessionID);
+    this.loadedThreads.add(threadId);
   }
 
   async sendPrompt(sessionID, body = {}, directory) {
-    const dir = this.#dirForSession(sessionID, directory);
-    await this.#ensureThreadLoaded(sessionID, dir);
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
+    const dir = this.#dirForSession(threadId, directory);
+    await this.#ensureThreadLoaded(threadId, dir);
 
-    const prefs = this.sessionPrefs.get(sessionID) || {};
-    const pending = this.pendingSynthetic.get(sessionID) || [];
-    this.pendingSynthetic.delete(sessionID);
+    const prefs = this.sessionPrefs.get(threadId) || {};
+    const pending = this.pendingSynthetic.get(threadId) || [];
+    this.pendingSynthetic.delete(threadId);
 
     const input = [];
-    const instructions = this.sessionInstructions.get(sessionID);
+    const instructions = this.sessionInstructions.get(threadId);
     if (instructions && instructions.size > 0) {
       input.push({ type: 'text', text: [...instructions.values()].join('\n\n') });
     }
@@ -936,22 +1076,22 @@ export class CodexBridgeRuntime {
 
     const messageId = body.id || `msg_${Date.now()}`;
     const delivery = body.delivery || 'queue';
-    const active = this.activeTurns.get(sessionID);
+    const active = this.activeTurns.get(threadId);
     if (active && body.delivery === 'steer') {
       await this.rpc.request('turn/steer', {
-        threadId: sessionID,
+        threadId,
         expectedTurnId: active.turnId,
         input,
       });
       this.eventBus.publish('session.inbox.enqueued', {
-        sessionID,
+        sessionID: extId,
         inboxID: messageId,
         item: { type: 'user', delivery, payload: { text: body.text || '', files: [] } },
       }, { directory: dir });
-      this.eventBus.publish('session.inbox.delivered', { sessionID, inboxID: messageId }, { directory: dir });
+      this.eventBus.publish('session.inbox.delivered', { sessionID: extId, inboxID: messageId }, { directory: dir });
       return {
         id: messageId,
-        sessionID,
+        sessionID: extId,
         time: { created: Date.now() },
         type: 'user',
         delivery,
@@ -961,7 +1101,7 @@ export class CodexBridgeRuntime {
 
     const isPlan = prefs.agent === 'plan';
     await this.rpc.request('turn/start', {
-      threadId: sessionID,
+      threadId,
       input,
       cwd: dir,
       ...(prefs.model?.id ? { model: prefs.model.id } : {}),
@@ -971,15 +1111,15 @@ export class CodexBridgeRuntime {
     });
 
     this.eventBus.publish('session.inbox.enqueued', {
-      sessionID,
+      sessionID: extId,
       inboxID: messageId,
       item: { type: 'user', delivery, payload: { text: body.text || '', files: [] } },
     }, { directory: dir });
-    this.eventBus.publish('session.inbox.delivered', { sessionID, inboxID: messageId }, { directory: dir });
+    this.eventBus.publish('session.inbox.delivered', { sessionID: extId, inboxID: messageId }, { directory: dir });
 
     return {
       id: messageId,
-      sessionID,
+      sessionID: extId,
       time: { created: Date.now() },
       type: 'user',
       delivery,
@@ -988,30 +1128,34 @@ export class CodexBridgeRuntime {
   }
 
   async interruptSession(sessionID) {
-    const active = this.activeTurns.get(sessionID);
+    const threadId = this.#toThreadId(sessionID);
+    const active = this.activeTurns.get(threadId);
     if (!active) return { interrupted: false };
     await this.rpc.request('turn/interrupt', {
-      threadId: sessionID,
+      threadId,
       turnId: active.turnId,
     });
     return { interrupted: true };
   }
 
   getSessionDiff(sessionID) {
-    return this.sessionPrefs.get(sessionID)?.lastDiffs || [];
+    const threadId = this.#toThreadId(sessionID);
+    return this.sessionPrefs.get(threadId)?.lastDiffs || [];
   }
 
   async compactSession(sessionID, { id } = {}) {
-    await this.#ensureThreadLoaded(sessionID);
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
+    await this.#ensureThreadLoaded(threadId);
     this.eventBus.publish('session.compaction.started', {
-      sessionID,
+      sessionID: extId,
       inputID: id,
       reason: 'manual',
-    }, { directory: this.#dirForSession(sessionID) });
-    await this.rpc.request('thread/compact/start', { threadId: sessionID });
+    }, { directory: this.#dirForSession(threadId) });
+    await this.rpc.request('thread/compact/start', { threadId });
     return {
       id: id || `cmp_${Date.now()}`,
-      sessionID,
+      sessionID: extId,
       time: { created: Date.now() },
       type: 'compaction',
       delivery: 'queue',
@@ -1019,40 +1163,50 @@ export class CodexBridgeRuntime {
     };
   }
 
-  async forkSession(sessionID, { before } = {}) {
+  async forkSession(sessionID, { before, id: requestedId } = {}) {
+    const threadId = this.#toThreadId(sessionID);
+    const extParentId = this.#toSessionId(threadId);
     const catalog = this.catalogCache || await this.getCatalog();
     let lastTurnId;
     if (before) {
-      const readRes = await this.rpc.request('thread/read', { threadId: sessionID, includeTurns: true }).catch(() => null);
+      const readRes = await this.rpc.request('thread/read', { threadId, includeTurns: true }).catch(() => null);
       if (readRes?.thread) lastTurnId = resolveLastTurnIdBeforeMessage(readRes.thread, before);
     }
     const res = await this.rpc.request('thread/fork', {
-      threadId: sessionID,
+      threadId,
       ...(lastTurnId ? { lastTurnId } : {}),
     });
     const thread = res?.thread;
     if (!thread?.id) throw new BridgeHttpError(500, 'UnknownError', 'Failed to fork thread');
+    if (typeof requestedId === 'string' && requestedId.trim()) {
+      this.#bindSessionAlias(requestedId.trim(), thread.id);
+    }
+    const extChildId = this.#toSessionId(thread.id);
     this.loadedThreads.add(thread.id);
-    const dir = this.#dirForSession(sessionID);
+    const dir = this.#dirForSession(threadId);
     this.threadDirectories.set(thread.id, dir);
     this.eventBus.publish('session.forked', {
-      sessionID: thread.id,
-      parentID: sessionID,
+      sessionID: extChildId,
+      parentID: extParentId,
       ...(before ? { boundary: { type: 'before', messageID: before } } : {}),
     }, { directory: dir });
     return mapThreadToSession(thread, {
+      sessionID: extChildId,
+      parentID: extParentId,
       defaultProviderId: catalog.defaultProviderId,
       defaultModelId: catalog.defaultModel?.id,
     });
   }
 
   stageRevert(sessionID, { messageID, files } = {}) {
-    const prefs = this.#getPrefs(sessionID);
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
+    const prefs = this.#getPrefs(threadId);
     const revert = files === false
       ? { messageID, partID: CONVERSATION_REVERT_MARKER }
       : { messageID };
     prefs.revert = revert;
-    this.eventBus.publish('session.revert.staged', { sessionID, revert }, { directory: this.#dirForSession(sessionID) });
+    this.eventBus.publish('session.revert.staged', { sessionID: extId, revert }, { directory: this.#dirForSession(threadId) });
     return revert;
   }
 
@@ -1061,7 +1215,9 @@ export class CodexBridgeRuntime {
       this.clearRevert(sessionID);
       return null;
     }
-    const prefs = this.#getPrefs(sessionID);
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
+    const prefs = this.#getPrefs(threadId);
     if (prefs.revert && prefs.revert.partID !== CONVERSATION_REVERT_MARKER) {
       throw new BridgeHttpError(409, 'ConflictError', 'A file rewind is already staged', {
         code: 'openchamber:staged-file-revert',
@@ -1069,58 +1225,66 @@ export class CodexBridgeRuntime {
     }
     const revert = { messageID, partID: CONVERSATION_REVERT_MARKER };
     prefs.revert = revert;
-    this.eventBus.publish('session.revert.staged', { sessionID, revert }, { directory: this.#dirForSession(sessionID) });
+    this.eventBus.publish('session.revert.staged', { sessionID: extId, revert }, { directory: this.#dirForSession(threadId) });
     return revert;
   }
 
   clearRevert(sessionID) {
-    const prefs = this.#getPrefs(sessionID);
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
+    const prefs = this.#getPrefs(threadId);
     delete prefs.revert;
-    this.eventBus.publish('session.revert.cleared', { sessionID }, { directory: this.#dirForSession(sessionID) });
+    this.eventBus.publish('session.revert.cleared', { sessionID: extId }, { directory: this.#dirForSession(threadId) });
   }
 
   async commitRevert(sessionID) {
-    const prefs = this.#getPrefs(sessionID);
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
+    const prefs = this.#getPrefs(threadId);
     const staged = prefs.revert;
     if (!staged?.messageID) return;
-    const readRes = await this.rpc.request('thread/read', { threadId: sessionID, includeTurns: true }).catch(() => null);
+    const readRes = await this.rpc.request('thread/read', { threadId, includeTurns: true }).catch(() => null);
     const beforeTurnId = readRes?.thread ? resolveTurnIdForMessage(readRes.thread, staged.messageID) : undefined;
-    await this.#ensureThreadLoaded(sessionID);
+    await this.#ensureThreadLoaded(threadId);
     if (beforeTurnId) {
-      await this.rpc.request('thread/revert', { threadId: sessionID, beforeTurnId });
+      await this.rpc.request('thread/revert', { threadId, beforeTurnId });
     }
     delete prefs.revert;
     this.eventBus.publish('session.revert.committed', {
-      sessionID,
+      sessionID: extId,
       to: staged.messageID,
-    }, { directory: this.#dirForSession(sessionID) });
+    }, { directory: this.#dirForSession(threadId) });
   }
 
   moveSession(sessionID, { directory } = {}) {
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
     const dir = normalizeDirectory(directory) || this.defaultDirectory;
-    this.threadDirectories.set(sessionID, dir);
-    const prefs = this.#getPrefs(sessionID);
+    this.threadDirectories.set(threadId, dir);
+    const prefs = this.#getPrefs(threadId);
     prefs.directory = dir;
     this.eventBus.publish('session.moved', {
-      sessionID,
+      sessionID: extId,
       projectID: projectIdForDirectory(dir),
       location: { directory: dir },
     }, { directory: dir });
   }
 
   async runSessionShell(sessionID, { id, command } = {}, directory) {
-    const dir = this.#dirForSession(sessionID, directory);
-    await this.#ensureThreadLoaded(sessionID, dir);
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
+    const dir = this.#dirForSession(threadId, directory);
+    await this.#ensureThreadLoaded(threadId, dir);
     const shellID = id || `sh_${Date.now()}`;
     this.eventBus.publish('session.shell.started', {
-      sessionID,
+      sessionID: extId,
       shell: { id: shellID, command, status: 'running' },
     }, { directory: dir });
 
     let exit = 0;
     let output = '';
     try {
-      const res = await this.rpc.request('thread/shellCommand', { threadId: sessionID, command });
+      const res = await this.rpc.request('thread/shellCommand', { threadId, command });
       if (typeof res?.exitCode === 'number') exit = res.exitCode;
       output = `${res?.stdout || ''}${res?.stderr || ''}`;
     } catch {
@@ -1137,23 +1301,24 @@ export class CodexBridgeRuntime {
     }
 
     this.eventBus.publish('session.shell.ended', {
-      sessionID,
+      sessionID: extId,
       shell: { id: shellID, command, status: 'exited', exit },
       output: { output, cursor: output.length, size: output.length, truncated: false },
     }, { directory: dir });
   }
 
   async runSessionCommand(sessionID, { name, text, files } = {}, directory) {
-    const dir = this.#dirForSession(sessionID, directory);
+    const threadId = this.#toThreadId(sessionID);
+    const dir = this.#dirForSession(threadId, directory);
     if (name === 'compact') {
       await this.compactSession(sessionID);
       return;
     }
     if (name === 'review') {
-      await this.#ensureThreadLoaded(sessionID, dir);
+      await this.#ensureThreadLoaded(threadId, dir);
       const instructions = typeof text === 'string' ? text.trim() : '';
       await this.rpc.request('review/start', {
-        threadId: sessionID,
+        threadId,
         target: instructions ? { type: 'custom', instructions } : { type: 'uncommittedChanges' },
         delivery: 'inline',
       });
@@ -1164,20 +1329,23 @@ export class CodexBridgeRuntime {
   }
 
   putSessionInstruction(sessionID, key, value) {
-    let map = this.sessionInstructions.get(sessionID);
+    const threadId = this.#toThreadId(sessionID);
+    let map = this.sessionInstructions.get(threadId);
     if (!map) {
       map = new Map();
-      this.sessionInstructions.set(sessionID, map);
+      this.sessionInstructions.set(threadId, map);
     }
     map.set(key, String(value ?? ''));
   }
 
   deleteSessionInstruction(sessionID, key) {
-    this.sessionInstructions.get(sessionID)?.delete(key);
+    const threadId = this.#toThreadId(sessionID);
+    this.sessionInstructions.get(threadId)?.delete(key);
   }
 
   listSessionInstructions(sessionID) {
-    const map = this.sessionInstructions.get(sessionID);
+    const threadId = this.#toThreadId(sessionID);
+    const map = this.sessionInstructions.get(threadId);
     if (!map) return [];
     return [...map.entries()].map(([key, value]) => ({ key, value }));
   }
@@ -1200,14 +1368,16 @@ export class CodexBridgeRuntime {
   }
 
   listSessionPermissions(sessionID) {
+    const extId = this.#toSessionId(this.#toThreadId(sessionID));
     return [...this.pendingPermissions.values()]
-      .filter((p) => p.permission.sessionID === sessionID)
+      .filter((p) => p.permission.sessionID === extId || p.permission.sessionID === sessionID)
       .map((p) => p.permission);
   }
 
   listSessionForms(sessionID) {
+    const extId = this.#toSessionId(this.#toThreadId(sessionID));
     return [...this.pendingForms.values()]
-      .filter((f) => f.form.sessionID === sessionID)
+      .filter((f) => f.form.sessionID === extId || f.form.sessionID === sessionID)
       .map((f) => f.form);
   }
 
@@ -1259,25 +1429,28 @@ export class CodexBridgeRuntime {
   }
 
   getPermission(sessionID, requestID) {
+    const extId = this.#toSessionId(this.#toThreadId(sessionID));
     const entry = this.pendingPermissions.get(requestID);
-    if (!entry || entry.permission.sessionID !== sessionID) {
+    if (!entry || (entry.permission.sessionID !== extId && entry.permission.sessionID !== sessionID)) {
       throw new BridgeHttpError(404, 'PermissionNotFoundError', `Permission ${requestID} not found`);
     }
     return entry.permission;
   }
 
   replyPermission(sessionID, requestID, body = {}) {
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
     const entry = this.pendingPermissions.get(requestID);
-    if (!entry || entry.permission.sessionID !== sessionID) {
+    if (!entry || (entry.permission.sessionID !== extId && entry.permission.sessionID !== sessionID)) {
       throw new BridgeHttpError(404, 'PermissionNotFoundError', `Permission ${requestID} not found`);
     }
     this.pendingPermissions.delete(requestID);
     const payload = mapPermissionReplyToCodex(entry, body.decision || 'once');
     this.rpc.respond(entry.rpcId, payload);
     this.eventBus.publish('permission.replied', {
-      sessionID,
+      sessionID: extId,
       requestID,
-    }, { directory: this.#dirForSession(sessionID) });
+    }, { directory: this.#dirForSession(threadId) });
   }
 
   listForms() {
@@ -1285,29 +1458,33 @@ export class CodexBridgeRuntime {
   }
 
   replyForm(sessionID, formID, body = {}) {
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
     const entry = this.pendingForms.get(formID);
-    if (!entry || entry.form.sessionID !== sessionID) {
+    if (!entry || (entry.form.sessionID !== extId && entry.form.sessionID !== sessionID)) {
       throw new BridgeHttpError(404, 'FormNotFoundError', `Form ${formID} not found`);
     }
     this.pendingForms.delete(formID);
     this.rpc.respond(entry.rpcId, mapFormAnswerToCodex(body.answer));
     this.eventBus.publish('form.replied', {
-      sessionID,
+      sessionID: extId,
       id: formID,
-    }, { directory: this.#dirForSession(sessionID) });
+    }, { directory: this.#dirForSession(threadId) });
   }
 
   cancelForm(sessionID, formID) {
+    const threadId = this.#toThreadId(sessionID);
+    const extId = this.#toSessionId(threadId);
     const entry = this.pendingForms.get(formID);
-    if (!entry || entry.form.sessionID !== sessionID) {
+    if (!entry || (entry.form.sessionID !== extId && entry.form.sessionID !== sessionID)) {
       throw new BridgeHttpError(404, 'FormNotFoundError', `Form ${formID} not found`);
     }
     this.pendingForms.delete(formID);
     this.rpc.respond(entry.rpcId, { answers: {} });
     this.eventBus.publish('form.cancelled', {
-      sessionID,
+      sessionID: extId,
       id: formID,
-    }, { directory: this.#dirForSession(sessionID) });
+    }, { directory: this.#dirForSession(threadId) });
   }
 
   async findFiles(query, directory) {

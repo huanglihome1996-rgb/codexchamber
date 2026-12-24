@@ -148,19 +148,21 @@ export const mapCodexTokenUsage = (tokenUsage) => {
   };
 };
 
-export const mapThreadToSession = (thread, { defaultProviderId = 'openai', defaultModelId = 'gpt-5', localState = {} } = {}) => {
+export const mapThreadToSession = (thread, { defaultProviderId = 'openai', defaultModelId = 'gpt-5', localState = {}, sessionID, parentID } = {}) => {
   const directory = normalizeDirectory(localState.directory || thread.cwd || process.cwd());
   const created = toMs(thread.createdAt);
   const updated = toMs(thread.updatedAt, created);
   const providerID = localState.model?.providerID || thread.modelProvider || defaultProviderId;
   const modelID = localState.model?.id || thread.model || defaultModelId;
   const variant = localState.model?.variant ?? thread.reasoningEffort ?? undefined;
+  const id = sessionID || thread.id;
+  const resolvedParentID = parentID || thread.parentThreadId;
 
   const session = {
-    id: thread.id,
+    id,
     projectID: projectIdForDirectory(directory),
     location: { directory },
-    slug: thread.id.slice(0, 8),
+    slug: id.slice(0, 8),
     title: localState.title ?? (thread.name || thread.preview || 'New session'),
     agent: localState.agent || 'build',
     model: variant ? { providerID, id: modelID, variant } : { providerID, id: modelID },
@@ -173,7 +175,7 @@ export const mapThreadToSession = (thread, { defaultProviderId = 'openai', defau
       ...(localState.archived ? { archived: localState.archived } : {}),
     },
   };
-  if (thread.parentThreadId) session.parentID = thread.parentThreadId;
+  if (resolvedParentID) session.parentID = resolvedParentID;
   if (localState.metadata) session.metadata = localState.metadata;
   if (localState.revert) session.revert = localState.revert;
   return session;

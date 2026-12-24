@@ -366,6 +366,42 @@ describe('bridge-server Phase 2 routes', () => {
     const inboxSdk = await sdk.session.inbox.list({ sessionID: 'thr_1' });
     assert.ok(Array.isArray(inboxSdk));
 
+    // 8. Client-supplied sessionID alias (draft-first send)
+    const sseController = new AbortController();
+    const sseRes = await fetch(`${base}/api/event`, { headers, signal: sseController.signal });
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    const sseEvents = [];
+    const readSse = (async () => {
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) !== -1) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const dataLine = block.split('\n').find((l) => l.startsWith('data:'));
+          if (dataLine) sseEvents.push(JSON.parse(dataLine.slice(5).trim()));
+        }
+        if (sseEvents.some((e) => e.type === 'session.created' && e.data?.sessionID === 'ses_custom_123')) break;
+      }
+    })();
+
+    const aliased = await sdk.session.create({ id: 'ses_custom_123', title: 'Draft' });
+    assert.equal(aliased.id, 'ses_custom_123');
+    transport.emitNotification('thread/started', {
+      thread: { id: 'thr_eph_1', cwd: tmpDir, createdAt: 1700000000, updatedAt: 1700000000 },
+    });
+    await readSse;
+    sseController.abort();
+
+    const fetchedAlias = await sdk.session.get({ sessionID: 'ses_custom_123' });
+    assert.equal(fetchedAlias.id, 'ses_custom_123');
+    const promptAlias = await sdk.session.prompt({ sessionID: 'ses_custom_123', text: 'hello' });
+    assert.equal(promptAlias.sessionID, 'ses_custom_123');
+
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 });
