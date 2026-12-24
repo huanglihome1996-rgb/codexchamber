@@ -34,9 +34,11 @@ const main = async () => {
   }
 
   const password = process.env.OPENCODE_PASSWORD || process.env.OPENCODE_SERVER_PASSWORD || undefined;
+  const openchamberDataDir = process.env.OPENCHAMBER_DATA_DIR || path.join(os.homedir(), '.config', 'openchamber');
+  const openchamberSettingsPath = path.join(openchamberDataDir, 'settings.json');
   const rpc = new CodexRpcClient();
   const eventBus = new OpenCodeEventBus();
-  const runtime = new CodexBridgeRuntime({ rpc, eventBus });
+  const runtime = new CodexBridgeRuntime({ rpc, eventBus, openchamberSettingsPath });
 
   let shuttingDown = false;
   let server = null;

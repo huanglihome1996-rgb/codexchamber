@@ -489,3 +489,201 @@ function rpc2Compat(rpcClient, codexHome) {
     respondError: () => {},
   };
 }
+
+describe('bridge-server permission/sandbox sync and tool progress throttling', () => {
+  let server;
+  let eventBus;
+  let rpc;
+
+  afterEach(async () => {
+    eventBus?.close();
+    if (server) await new Promise((r) => server.close(r));
+    rpc?.close();
+  });
+
+  it('syncs sandbox/approvalPolicy across settings fallback, explicit overrides, agent switches, inheritance, and throttles tool progress', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-perm-'));
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    fs.writeFileSync(settingsPath, JSON.stringify({ permissionDefaultMode: 'auto' }), 'utf8');
+
+    const rpcCalls = [];
+    let threadCounter = 0;
+    let transport;
+
+    transport = createFakeTransport((msg, reply) => {
+      if (msg.method) rpcCalls.push({ method: msg.method, params: msg.params });
+      if (!msg.method && msg.id !== undefined) return;
+      switch (msg.method) {
+        case 'initialize':
+          reply({ id: msg.id, result: { codexHome: tmpDir, userAgent: 'codexchamber' } });
+          break;
+        case 'modelProvider/list':
+          reply({ id: msg.id, result: { data: [{ id: 'openai', name: 'OpenAI' }], defaultProviderId: 'openai' } });
+          break;
+        case 'model/list':
+          reply({ id: msg.id, result: { data: [{ id: 'gpt-5', displayName: 'GPT-5', isDefault: true }] } });
+          break;
+        case 'config/read':
+          reply({ id: msg.id, result: { config: { model: 'gpt-5' } } });
+          break;
+        case 'thread/start': {
+          threadCounter += 1;
+          reply({ id: msg.id, result: { thread: { id: `thr_p_${threadCounter}`, cwd: tmpDir, createdAt: 1700000000, updatedAt: 1700000000 } } });
+          break;
+        }
+        case 'turn/start':
+          reply({ id: msg.id, result: { turn: { id: `turn_${rpcCalls.length}`, status: 'inProgress', items: [] } } });
+          break;
+        default:
+          reply({ id: msg.id, result: {} });
+      }
+    });
+
+    rpc = new CodexRpcClient({ transport });
+    await rpc.start();
+    eventBus = new OpenCodeEventBus();
+    const runtime = new CodexBridgeRuntime({
+      rpc,
+      eventBus,
+      defaultDirectory: tmpDir,
+      openchamberSettingsPath: settingsPath,
+      toolProgressThrottleMs: 100,
+      toolProgressMaxBytes: 1024,
+    });
+    server = createBridgeHttpServer({ runtime, eventBus });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+    const headers = { 'Content-Type': 'application/json', 'x-opencode-directory': encodeURIComponent(tmpDir) };
+
+    try {
+      // 1. New session without metadata.permissions.mode falls back to settings.json permissionDefaultMode='auto'
+      const created = await fetch(`${base}/api/session`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ title: 'Auto Fallback' }),
+      }).then((r) => r.json());
+      const sid = created.data.id;
+      assert.equal(sid, 'thr_p_1');
+
+      const firstThreadStart = rpcCalls.filter((c) => c.method === 'thread/start').at(-1);
+      assert.equal(firstThreadStart.params.approvalPolicy, 'never');
+      assert.equal(firstThreadStart.params.sandbox, 'danger-full-access');
+
+      await fetch(`${base}/api/session/${sid}/prompt`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ text: 'turn 1' }),
+      });
+      const firstTurnStart = rpcCalls.filter((c) => c.method === 'turn/start').at(-1);
+      assert.equal(firstTurnStart.params.approvalPolicy, 'never');
+      assert.deepEqual(firstTurnStart.params.sandboxPolicy, { type: 'dangerFullAccess' });
+
+      // 2. Child session created with parentID inherits auto mode
+      const child = await fetch(`${base}/api/session`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ title: 'Child', parentID: sid }),
+      }).then((r) => r.json());
+      assert.equal(child.data.id, 'thr_p_2');
+      const childThreadStart = rpcCalls.filter((c) => c.method === 'thread/start').at(-1);
+      assert.equal(childThreadStart.params.approvalPolicy, 'never');
+      assert.equal(childThreadStart.params.sandbox, 'danger-full-access');
+
+      // 3. Switch agent to plan -> readOnly, then back to build -> dangerFullAccess
+      await fetch(`${base}/api/session/${sid}/agent`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ agent: 'plan' }),
+      });
+      await fetch(`${base}/api/session/${sid}/prompt`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ text: 'plan turn' }),
+      });
+      const planResume = rpcCalls.filter((c) => c.method === 'thread/resume').at(-1);
+      assert.equal(planResume.params.sandbox, 'read-only');
+      const planTurn = rpcCalls.filter((c) => c.method === 'turn/start').at(-1);
+      assert.deepEqual(planTurn.params.sandboxPolicy, { type: 'readOnly' });
+
+      await fetch(`${base}/api/session/${sid}/agent`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ agent: 'build' }),
+      });
+      await fetch(`${base}/api/session/${sid}/prompt`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ text: 'build turn' }),
+      });
+      const buildResume = rpcCalls.filter((c) => c.method === 'thread/resume').at(-1);
+      assert.equal(buildResume.params.sandbox, 'danger-full-access');
+      const buildTurn = rpcCalls.filter((c) => c.method === 'turn/start').at(-1);
+      assert.deepEqual(buildTurn.params.sandboxPolicy, { type: 'dangerFullAccess' });
+
+      // 4. Explicit update to 'ask' overrides settings.json default
+      await fetch(`${base}/api/session/${sid}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ metadata: { permissions: { mode: 'ask' } } }),
+      });
+      await fetch(`${base}/api/session/${sid}/synthetic`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ text: 'synthetic resume', resume: true }),
+      });
+      const askResume = rpcCalls.filter((c) => c.method === 'thread/resume').at(-1);
+      assert.equal(askResume.params.approvalPolicy, 'on-request');
+      assert.equal(askResume.params.sandbox, 'workspace-write');
+      const askTurn = rpcCalls.filter((c) => c.method === 'turn/start').at(-1);
+      assert.equal(askTurn.params.approvalPolicy, 'on-request');
+      assert.deepEqual(askTurn.params.sandboxPolicy, { type: 'workspaceWrite', networkAccess: true });
+
+      // 5. Rapid outputDelta stream is throttled and tail-capped
+      const sseController = new AbortController();
+      const sseRes = await fetch(`${base}/api/event`, { headers, signal: sseController.signal });
+      const reader = sseRes.body.getReader();
+      const decoder = new TextDecoder();
+      const progressEvents = [];
+      let doneReading = false;
+      const readLoop = (async () => {
+        let buf = '';
+        while (!doneReading) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf('\n\n')) !== -1) {
+            const block = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            const dataLine = block.split('\n').find((l) => l.startsWith('data:'));
+            if (!dataLine) continue;
+            const evt = JSON.parse(dataLine.slice(5).trim());
+            if (evt.type === 'session.tool.progress') progressEvents.push(evt);
+            if (evt.type === 'session.execution.succeeded') doneReading = true;
+          }
+        }
+      })();
+
+      transport.emitNotification('turn/started', { threadId: sid, turn: { id: 'turn_prog' } });
+      transport.emitNotification('item/started', { threadId: sid, item: { id: 'cmd_1', type: 'commandExecution', command: 'seq 200' } });
+      const chunk = 'x'.repeat(300);
+      for (let i = 0; i < 200; i += 1) {
+        transport.emitNotification('item/commandExecution/outputDelta', { threadId: sid, itemId: 'cmd_1', delta: chunk });
+      }
+      transport.emitNotification('item/completed', { threadId: sid, item: { id: 'cmd_1', type: 'commandExecution', command: 'seq 200', exitCode: 0, aggregatedOutput: 'final' } });
+      transport.emitNotification('turn/completed', { threadId: sid, turn: { id: 'turn_prog', status: 'completed' } });
+
+      await readLoop;
+      sseController.abort();
+
+      assert.ok(progressEvents.length >= 1 && progressEvents.length < 10, `expected throttled progress events, got ${progressEvents.length}`);
+      for (const evt of progressEvents) {
+        assert.ok(evt.data.metadata.output.length <= 1024);
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
