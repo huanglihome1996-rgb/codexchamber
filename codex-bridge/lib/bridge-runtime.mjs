@@ -26,6 +26,7 @@ import {
   resolveDefaultModel,
   resolveLastTurnIdBeforeMessage,
   resolveTurnIdForMessage,
+  sameDirectory,
 } from './protocol-mapper.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -50,21 +51,82 @@ export class CodexBridgeRuntime {
     this.sessionPrefs = new Map();
     this.pendingSynthetic = new Map();
     this.syntheticHistory = new Map();
+    this.userMetadataById = new Map();
     this.activeTurns = new Map();
     this.pendingPermissions = new Map();
     this.pendingForms = new Map();
     this.ephemeralThreads = new Set();
     this.ephemeralWaiters = new Map();
     this.sessionInstructions = new Map();
+    this.instructionsDirty = new Set();
     this.skillPathIndex = new Map();
     this.catalogCache = null;
     this.sessionToThread = new Map();
     this.threadToSession = new Map();
     this.aliasesLoaded = false;
-    this.creatingWithClientId = 0;
+    this.stateLoaded = false;
+    this.creatingSessionDepth = 0;
     this.deferredThreadStarted = new Map();
 
     this.#bindRpcEvents();
+  }
+
+  #stateFilePath() {
+    const home = this.rpc?.codexHome;
+    if (!home || !fs.existsSync(home)) return null;
+    return path.join(home, 'codex-bridge-session-state.json');
+  }
+
+  #ensureStateLoaded() {
+    if (this.stateLoaded) return;
+    this.stateLoaded = true;
+    const filePath = this.#stateFilePath();
+    if (!filePath) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (!raw || typeof raw !== 'object') return;
+      if (raw.prefs && typeof raw.prefs === 'object') {
+        for (const [threadId, prefs] of Object.entries(raw.prefs)) {
+          if (typeof threadId === 'string' && prefs && typeof prefs === 'object') {
+            this.sessionPrefs.set(threadId, prefs);
+            if (prefs.directory) this.threadDirectories.set(threadId, prefs.directory);
+          }
+        }
+      }
+      if (raw.instructions && typeof raw.instructions === 'object') {
+        for (const [threadId, entries] of Object.entries(raw.instructions)) {
+          if (typeof threadId === 'string' && entries && typeof entries === 'object') {
+            this.sessionInstructions.set(threadId, new Map(Object.entries(entries)));
+          }
+        }
+      }
+    } catch {
+      // Ignore missing or corrupt state file
+    }
+  }
+
+  #persistState() {
+    const filePath = this.#stateFilePath();
+    if (!filePath) return;
+    try {
+      const prefs = {};
+      for (const [threadId, value] of this.sessionPrefs.entries()) {
+        if (value && typeof value === 'object' && Object.keys(value).length > 0) {
+          prefs[threadId] = value;
+        }
+      }
+      const instructions = {};
+      for (const [threadId, map] of this.sessionInstructions.entries()) {
+        if (map && map.size > 0) {
+          instructions[threadId] = Object.fromEntries(map.entries());
+        }
+      }
+      const tmpPath = `${filePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify({ prefs, instructions }), 'utf8');
+      fs.renameSync(tmpPath, filePath);
+    } catch {
+      // Ignore persistence errors
+    }
   }
 
   #aliasFilePath() {
@@ -133,6 +195,7 @@ export class CodexBridgeRuntime {
   }
 
   #emitSessionCreated(thread) {
+    this.#ensureStateLoaded();
     const session = mapThreadToSession(thread, {
       sessionID: this.#toSessionId(thread.id),
       parentID: thread.parentThreadId ? this.#toSessionId(thread.parentThreadId) : undefined,
@@ -152,16 +215,77 @@ export class CodexBridgeRuntime {
       version: OPENCODE_COMPAT_VERSION,
       ...(session.parentID ? { parentID: session.parentID } : {}),
       ...(session.metadata ? { metadata: session.metadata } : {}),
+      ...(session.permissions ? { permissions: session.permissions } : {}),
     }, { directory: dir });
   }
 
   #getPrefs(sessionID) {
+    this.#ensureStateLoaded();
     let prefs = this.sessionPrefs.get(sessionID);
     if (!prefs) {
       prefs = {};
       this.sessionPrefs.set(sessionID, prefs);
     }
     return prefs;
+  }
+
+  #effectivePermissionMode(threadId) {
+    this.#ensureStateLoaded();
+    const seen = new Set();
+    let current = threadId;
+    for (let depth = 0; current && depth < 32 && !seen.has(current); depth += 1) {
+      seen.add(current);
+      const prefs = this.sessionPrefs.get(current);
+      const mode = prefs?.metadata?.permissions?.mode;
+      if (mode === 'ask' || mode === 'safety' || mode === 'auto') return mode;
+      const parent = prefs?.parentID || prefs?.metadata?.openchamber?.parentID;
+      current = typeof parent === 'string' && parent ? this.#toThreadId(parent) : null;
+    }
+    return null;
+  }
+
+  #resolveCodexApprovalPolicy(threadId) {
+    const mode = this.#effectivePermissionMode(threadId);
+    if (mode === 'auto') return 'never';
+    if (mode === 'ask') return 'on-request';
+    return undefined;
+  }
+
+  #evaluateRuleset(threadId, action) {
+    const prefs = this.sessionPrefs.get(threadId);
+    const rules = Array.isArray(prefs?.permissions) ? prefs.permissions : [];
+    let effect = null;
+    for (const rule of rules) {
+      if (!rule || typeof rule !== 'object') continue;
+      if (rule.action === action || rule.action === '*') {
+        if (rule.effect === 'allow' || rule.effect === 'deny' || rule.effect === 'ask') {
+          effect = rule.effect;
+        }
+      }
+    }
+    return effect;
+  }
+
+  #buildDeveloperInstructions(threadId) {
+    this.#ensureStateLoaded();
+    const map = this.sessionInstructions.get(threadId);
+    if (!map || map.size === 0) return '';
+    return [...map.values()].filter(Boolean).join('\n\n');
+  }
+
+  #flushAutoApprovedPermissions() {
+    for (const [requestID, entry] of [...this.pendingPermissions.entries()]) {
+      const threadId = entry.params?.threadId;
+      if (!threadId) continue;
+      if (this.#effectivePermissionMode(threadId) !== 'auto') continue;
+      this.pendingPermissions.delete(requestID);
+      const payload = mapPermissionReplyToCodex(entry, 'always');
+      this.rpc.respond(entry.rpcId, payload);
+      this.eventBus.publish('permission.replied', {
+        sessionID: entry.permission.sessionID,
+        requestID,
+      }, { directory: this.#dirForSession(threadId) });
+    }
   }
 
   #dirForSession(sessionID, fallback) {
@@ -177,7 +301,7 @@ export class CodexBridgeRuntime {
     });
   }
 
-  #handleServerRequest(rpcId, method, params) {
+  async #handleServerRequest(rpcId, method, params) {
     const sessionID = this.#toSessionId(params.threadId);
     if (
       method === 'item/commandExecution/requestApproval'
@@ -186,8 +310,58 @@ export class CodexBridgeRuntime {
     ) {
       const mapped = mapApprovalToPermission(rpcId, method, params);
       mapped.permission.sessionID = sessionID;
-      this.pendingPermissions.set(mapped.requestID, mapped);
       const directory = this.#dirForSession(params.threadId);
+      const ruleEffect = this.#evaluateRuleset(params.threadId, mapped.permission.action);
+      if (ruleEffect === 'deny') {
+        this.rpc.respond(rpcId, mapPermissionReplyToCodex(mapped, 'reject'));
+        return;
+      }
+      if (ruleEffect === 'allow') {
+        this.rpc.respond(rpcId, mapPermissionReplyToCodex(mapped, 'once'));
+        return;
+      }
+
+      const mode = this.#effectivePermissionMode(params.threadId);
+      if (mode === 'auto') {
+        this.rpc.respond(rpcId, mapPermissionReplyToCodex(mapped, 'always'));
+        return;
+      }
+
+      if (mode === 'safety' && process.env.OPENCHAMBER_AGENT_TOOL_URL && process.env.OPENCHAMBER_AGENT_TOOL_TOKEN) {
+        try {
+          const evalUrl = new URL('/api/openchamber/permission-evaluate', process.env.OPENCHAMBER_AGENT_TOOL_URL);
+          const response = await fetch(evalUrl, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${process.env.OPENCHAMBER_AGENT_TOOL_TOKEN}`,
+            },
+            body: JSON.stringify({
+              sessionID,
+              agent: this.sessionPrefs.get(params.threadId)?.agent || 'build',
+              action: mapped.permission.action,
+              resources: mapped.permission.resources,
+              metadata: mapped.permission.metadata,
+              effect: 'ask',
+            }),
+            signal: AbortSignal.timeout(6_000),
+          });
+          if (response.ok) {
+            const answer = await response.json().catch(() => null);
+            if (answer?.effect === 'allow') {
+              this.rpc.respond(rpcId, mapPermissionReplyToCodex(mapped, 'once'));
+              return;
+            }
+            if (typeof answer?.message === 'string' && answer.message) {
+              mapped.permission.message = answer.message;
+            }
+          }
+        } catch {
+          // Fall back to asking the user on safety-net failure/timeout
+        }
+      }
+
+      this.pendingPermissions.set(mapped.requestID, mapped);
       this.eventBus.publish('permission.asked', mapped.permission, { directory });
       return;
     }
@@ -244,7 +418,7 @@ export class CodexBridgeRuntime {
         this.loadedThreads.add(thread.id);
         const dir = normalizeDirectory(thread.cwd) || this.defaultDirectory;
         this.threadDirectories.set(thread.id, dir);
-        if (this.creatingWithClientId > 0) {
+        if (this.creatingSessionDepth > 0) {
           this.deferredThreadStarted.set(thread.id, thread);
           return;
         }
@@ -254,6 +428,7 @@ export class CodexBridgeRuntime {
       case 'thread/name/updated': {
         const prefs = this.#getPrefs(params.threadId);
         if (params.threadName) prefs.title = params.threadName;
+        this.#persistState();
         this.eventBus.publish('session.renamed', {
           sessionID: this.#toSessionId(params.threadId),
           title: params.threadName || '',
@@ -263,18 +438,24 @@ export class CodexBridgeRuntime {
       case 'thread/archived': {
         const prefs = this.#getPrefs(params.threadId);
         prefs.archived = Date.now();
+        this.#persistState();
         this.eventBus.publish('session.archived', { sessionID: this.#toSessionId(params.threadId) }, { directory: this.#dirForSession(params.threadId) });
         return;
       }
       case 'thread/unarchived': {
         const prefs = this.#getPrefs(params.threadId);
         delete prefs.archived;
+        this.#persistState();
         this.eventBus.publish('session.unarchived', { sessionID: this.#toSessionId(params.threadId) }, { directory: this.#dirForSession(params.threadId) });
         return;
       }
       case 'thread/deleted': {
         const sessionID = this.#toSessionId(params.threadId);
         this.loadedThreads.delete(params.threadId);
+        this.sessionPrefs.delete(params.threadId);
+        this.sessionInstructions.delete(params.threadId);
+        this.instructionsDirty.delete(params.threadId);
+        this.#persistState();
         this.#deleteSessionAlias(params.threadId);
         this.eventBus.publish('session.deleted', { sessionID }, { directory: this.#dirForSession(params.threadId) });
         return;
@@ -618,6 +799,23 @@ export class CodexBridgeRuntime {
     return BUILTIN_AGENTS;
   }
 
+  getAgent(agentID) {
+    const agent = BUILTIN_AGENTS.find((a) => a.id === agentID);
+    if (!agent) {
+      throw new BridgeHttpError(404, 'AgentNotFoundError', `Agent not found: ${agentID}`);
+    }
+    return agent;
+  }
+
+  async getProvider(providerID, directory) {
+    const catalog = await this.getCatalog(directory);
+    const provider = catalog.providers.find((p) => p.id === providerID);
+    if (!provider) {
+      throw new BridgeHttpError(404, 'ProviderNotFoundError', `Provider not found: ${providerID}`);
+    }
+    return provider;
+  }
+
   async listSkills(directory) {
     const res = await this.rpc.request('skills/list', {
       cwds: directory ? [directory] : [this.defaultDirectory],
@@ -775,16 +973,62 @@ export class CodexBridgeRuntime {
     }
   }
 
-  async listSessions({ directory, limit = 100, cursor, search } = {}) {
+  async listSessions({ directory, limit = 100, cursor, search, archived, parentID, order } = {}) {
+    this.#ensureStateLoaded();
     const catalog = this.catalogCache || await this.getCatalog(directory);
-    const res = await this.rpc.request('thread/list', {
-      limit,
-      ...(cursor ? { cursor } : {}),
-      ...(directory ? { cwd: normalizeDirectory(directory) } : {}),
+    const normalizedDir = directory ? normalizeDirectory(directory) : undefined;
+    const baseQuery = {
+      ...(normalizedDir ? { cwd: normalizedDir } : {}),
       ...(search ? { searchTerm: search } : {}),
-    });
-    const threads = Array.isArray(res?.data) ? res.data : [];
-    const sessions = threads.map((t) => {
+    };
+
+    let threads = [];
+    let nextCursor = null;
+
+    if (archived === true) {
+      const res = await this.rpc.request('thread/list', {
+        limit,
+        archived: true,
+        ...(cursor ? { cursor } : {}),
+        ...baseQuery,
+      });
+      threads = (Array.isArray(res?.data) ? res.data : []).map((t) => ({ ...t, archived: true }));
+      nextCursor = res?.nextCursor || null;
+    } else if (archived === false) {
+      const res = await this.rpc.request('thread/list', {
+        limit,
+        archived: false,
+        ...(cursor ? { cursor } : {}),
+        ...baseQuery,
+      });
+      threads = Array.isArray(res?.data) ? res.data : [];
+      nextCursor = res?.nextCursor || null;
+    } else if (cursor) {
+      const res = await this.rpc.request('thread/list', {
+        limit,
+        cursor,
+        ...baseQuery,
+      });
+      threads = Array.isArray(res?.data) ? res.data : [];
+      nextCursor = res?.nextCursor || null;
+    } else {
+      const fetchLimit = Math.max(limit, 100);
+      const [activeRes, archivedRes] = await Promise.all([
+        this.rpc.request('thread/list', { limit: fetchLimit, archived: false, ...baseQuery }),
+        this.rpc.request('thread/list', { limit: fetchLimit, archived: true, ...baseQuery }).catch(() => ({ data: [] })),
+      ]);
+      const byId = new Map();
+      for (const t of Array.isArray(activeRes?.data) ? activeRes.data : []) {
+        if (t?.id) byId.set(t.id, t);
+      }
+      for (const t of Array.isArray(archivedRes?.data) ? archivedRes.data : []) {
+        if (t?.id && !byId.has(t.id)) byId.set(t.id, { ...t, archived: true });
+      }
+      threads = [...byId.values()];
+      nextCursor = activeRes?.nextCursor || null;
+    }
+
+    let sessions = threads.map((t) => {
       if (t.cwd) this.threadDirectories.set(t.id, normalizeDirectory(t.cwd));
       return mapThreadToSession(t, {
         sessionID: this.#toSessionId(t.id),
@@ -794,9 +1038,29 @@ export class CodexBridgeRuntime {
         localState: this.sessionPrefs.get(t.id),
       });
     });
+
+    if (parentID !== undefined) {
+      if (parentID === null || parentID === '') {
+        sessions = sessions.filter((s) => !s.parentID);
+      } else {
+        const targetExt = this.#toSessionId(this.#toThreadId(parentID));
+        sessions = sessions.filter((s) => s.parentID === parentID || s.parentID === targetExt);
+      }
+    }
+
+    if (order === 'asc') {
+      sessions.sort((a, b) => (a.time.updated - b.time.updated) || a.id.localeCompare(b.id));
+    } else {
+      sessions.sort((a, b) => (b.time.updated - a.time.updated) || a.id.localeCompare(b.id));
+    }
+
+    if (sessions.length > limit) {
+      sessions = sessions.slice(0, limit);
+    }
+
     return {
       data: sessions,
-      cursor: res?.nextCursor ? { next: res.nextCursor } : {},
+      cursor: nextCursor ? { next: nextCursor } : {},
     };
   }
 
@@ -809,25 +1073,29 @@ export class CodexBridgeRuntime {
   }
 
   async createSession(body = {}, directory) {
+    this.#ensureStateLoaded();
     const catalog = this.catalogCache || await this.getCatalog(directory);
     const cwd = normalizeDirectory(body?.location?.directory || directory) || this.defaultDirectory;
     const modelId = body?.model?.id || catalog.defaultModel?.id;
     const providerId = body?.model?.providerID || catalog.defaultProviderId;
     const requestedId = typeof body?.id === 'string' && body.id.trim() ? body.id.trim() : null;
+    const requestedMode = body?.metadata?.permissions?.mode;
+    const approvalPolicy = requestedMode === 'auto' ? 'never' : requestedMode === 'ask' ? 'on-request' : undefined;
 
-    if (requestedId) this.creatingWithClientId += 1;
+    this.creatingSessionDepth += 1;
     let res;
     try {
       res = await this.rpc.request('thread/start', {
         cwd,
         ...(modelId ? { model: modelId } : {}),
         ...(providerId ? { modelProvider: providerId } : {}),
+        ...(approvalPolicy ? { approvalPolicy } : {}),
       });
       if (requestedId && res?.thread?.id) {
         this.#bindSessionAlias(requestedId, res.thread.id);
       }
     } finally {
-      if (requestedId) this.creatingWithClientId = Math.max(0, this.creatingWithClientId - 1);
+      this.creatingSessionDepth = Math.max(0, this.creatingSessionDepth - 1);
     }
 
     const thread = res?.thread;
@@ -836,16 +1104,20 @@ export class CodexBridgeRuntime {
     this.loadedThreads.add(thread.id);
     this.threadDirectories.set(thread.id, cwd);
     const prefs = this.#getPrefs(thread.id);
+    prefs.directory = cwd;
     if (body?.title) prefs.title = body.title;
     if (body?.agent) prefs.agent = body.agent;
     if (body?.model) prefs.model = body.model;
     if (body?.metadata) prefs.metadata = body.metadata;
+    if (typeof body?.parentID === 'string' && body.parentID.trim()) prefs.parentID = body.parentID.trim();
+    if (Array.isArray(body?.permissions)) prefs.permissions = body.permissions;
+    this.#persistState();
 
     if (this.deferredThreadStarted.has(thread.id)) {
       this.deferredThreadStarted.delete(thread.id);
       this.#emitSessionCreated(thread);
     }
-    if (this.creatingWithClientId === 0 && this.deferredThreadStarted.size > 0) {
+    if (this.creatingSessionDepth === 0 && this.deferredThreadStarted.size > 0) {
       for (const deferred of this.deferredThreadStarted.values()) {
         this.#emitSessionCreated(deferred);
       }
@@ -862,6 +1134,7 @@ export class CodexBridgeRuntime {
   }
 
   async getSession(sessionID) {
+    this.#ensureStateLoaded();
     const threadId = this.#toThreadId(sessionID);
     const catalog = this.catalogCache || await this.getCatalog();
     let res;
@@ -886,14 +1159,27 @@ export class CodexBridgeRuntime {
     const threadId = this.#toThreadId(sessionID);
     const extId = this.#toSessionId(threadId);
     const prefs = this.#getPrefs(threadId);
+    let dirty = false;
     if (typeof body.title === 'string') {
       prefs.title = body.title;
+      dirty = true;
       await this.rpc.request('thread/name/set', { threadId, name: body.title }).catch(() => {});
       this.eventBus.publish('session.renamed', { sessionID: extId, title: body.title }, { directory: this.#dirForSession(threadId) });
     }
     if (body.metadata !== undefined) {
       prefs.metadata = body.metadata;
+      dirty = true;
       this.eventBus.publish('session.metadata.updated', { sessionID: extId, metadata: body.metadata }, { directory: this.#dirForSession(threadId) });
+      this.#flushAutoApprovedPermissions();
+    }
+    if (body.permissions !== undefined) {
+      prefs.permissions = body.permissions;
+      dirty = true;
+      this.eventBus.publish('session.permissions', { sessionID: extId, permissions: body.permissions }, { directory: this.#dirForSession(threadId) });
+    }
+    if (dirty) this.#persistState();
+    if (typeof body.archived === 'boolean') {
+      await this.archiveSession(sessionID, body.archived);
     }
   }
 
@@ -902,6 +1188,10 @@ export class CodexBridgeRuntime {
     const extId = this.#toSessionId(threadId);
     await this.rpc.request('thread/delete', { threadId });
     this.loadedThreads.delete(threadId);
+    this.sessionPrefs.delete(threadId);
+    this.sessionInstructions.delete(threadId);
+    this.instructionsDirty.delete(threadId);
+    this.#persistState();
     this.#deleteSessionAlias(threadId);
     this.eventBus.publish('session.deleted', { sessionID: extId }, { directory: this.#dirForSession(threadId) });
   }
@@ -913,10 +1203,12 @@ export class CodexBridgeRuntime {
     if (archived) {
       await this.rpc.request('thread/archive', { threadId });
       prefs.archived = Date.now();
+      this.#persistState();
       this.eventBus.publish('session.archived', { sessionID: extId }, { directory: this.#dirForSession(threadId) });
     } else {
       await this.rpc.request('thread/unarchive', { threadId });
       delete prefs.archived;
+      this.#persistState();
       this.eventBus.publish('session.unarchived', { sessionID: extId }, { directory: this.#dirForSession(threadId) });
     }
   }
@@ -926,6 +1218,7 @@ export class CodexBridgeRuntime {
     const extId = this.#toSessionId(threadId);
     const prefs = this.#getPrefs(threadId);
     prefs.viewed = idle;
+    this.#persistState();
     this.eventBus.publish('session.viewed', { sessionID: extId, idle }, { directory: this.#dirForSession(threadId) });
   }
 
@@ -935,6 +1228,7 @@ export class CodexBridgeRuntime {
     const prefs = this.#getPrefs(threadId);
     const previous = prefs.model;
     prefs.model = model;
+    this.#persistState();
     this.eventBus.publish('session.model.selected', {
       sessionID: extId,
       model,
@@ -948,6 +1242,7 @@ export class CodexBridgeRuntime {
     const prefs = this.#getPrefs(threadId);
     const previous = prefs.agent;
     prefs.agent = agent;
+    this.#persistState();
     this.eventBus.publish('session.agent.selected', {
       sessionID: extId,
       agent,
@@ -955,7 +1250,8 @@ export class CodexBridgeRuntime {
     }, { directory: this.#dirForSession(threadId) });
   }
 
-  async getSessionMessages(sessionID) {
+  async getSessionMessages(sessionID, { limit, order, cursor, type } = {}) {
+    this.#ensureStateLoaded();
     const threadId = this.#toThreadId(sessionID);
     const catalog = this.catalogCache || await this.getCatalog();
     let res;
@@ -967,13 +1263,55 @@ export class CodexBridgeRuntime {
     const thread = res?.thread;
     if (!thread) throw new BridgeHttpError(404, 'SessionNotFoundError', 'Session not found');
     const prefs = this.sessionPrefs.get(threadId) || {};
-    const messages = mapTurnsToMessages(thread, {
+    let messages = mapTurnsToMessages(thread, {
       defaultProviderId: catalog.defaultProviderId,
       defaultModelId: catalog.defaultModel?.id,
       agent: prefs.agent || 'build',
       syntheticMessages: this.syntheticHistory.get(threadId) || [],
+      userMetadataById: this.userMetadataById,
     });
-    return { data: messages, cursor: {} };
+
+    if (type) {
+      const types = new Set(Array.isArray(type) ? type : String(type).split(',').map((t) => t.trim()).filter(Boolean));
+      if (types.size > 0) messages = messages.filter((m) => types.has(m.type));
+    }
+
+    let decoded = null;
+    if (cursor) {
+      try {
+        decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+      } catch {
+        throw new BridgeHttpError(400, 'InvalidCursorError', 'Invalid cursor');
+      }
+    }
+
+    const effectiveOrder = decoded?.order || order || 'asc';
+    if (effectiveOrder === 'desc') {
+      messages = [...messages].reverse();
+    }
+
+    if (decoded?.id) {
+      const idx = messages.findIndex((m) => m.id === decoded.id);
+      if (idx !== -1) {
+        messages = messages.slice(idx + 1);
+      }
+    }
+
+    let nextCursor;
+    if (typeof limit === 'number' && Number.isFinite(limit) && limit > 0 && messages.length > limit) {
+      messages = messages.slice(0, limit);
+      const last = messages[messages.length - 1];
+      if (last?.id) {
+        nextCursor = Buffer.from(JSON.stringify({ id: last.id, order: effectiveOrder, direction: 'next' })).toString('base64url');
+      }
+    }
+
+    return { data: messages, cursor: nextCursor ? { next: nextCursor } : {} };
+  }
+
+  async getSessionContext(sessionID) {
+    const { data } = await this.getSessionMessages(sessionID);
+    return data;
   }
 
   async getSessionMessage(sessionID, messageID) {
@@ -983,9 +1321,11 @@ export class CodexBridgeRuntime {
     return found;
   }
 
-  addSynthetic(sessionID, body = {}) {
+  async addSynthetic(sessionID, body = {}, directory) {
+    this.#ensureStateLoaded();
     const threadId = this.#toThreadId(sessionID);
     const extId = this.#toSessionId(threadId);
+    const dir = this.#dirForSession(threadId, directory);
     const id = body.id || `syn_${Date.now()}`;
     const entry = {
       id,
@@ -1008,14 +1348,44 @@ export class CodexBridgeRuntime {
       text: entry.text,
       description: entry.description,
       metadata: entry.metadata,
-    }, { directory: this.#dirForSession(threadId) });
+    }, { directory: dir });
+
+    if (body.resume === true && entry.text) {
+      await this.#ensureThreadLoaded(threadId, dir);
+      const queued = this.pendingSynthetic.get(threadId) || [];
+      this.pendingSynthetic.delete(threadId);
+      const input = queued.filter((s) => s.text).map((s) => ({ type: 'text', text: s.text }));
+      if (input.length > 0) {
+        const prefs = this.sessionPrefs.get(threadId) || {};
+        const approvalPolicy = this.#resolveCodexApprovalPolicy(threadId);
+        const active = this.activeTurns.get(threadId);
+        if (active && body.delivery === 'steer') {
+          await this.rpc.request('turn/steer', {
+            threadId,
+            expectedTurnId: active.turnId,
+            input,
+          });
+        } else {
+          const isPlan = prefs.agent === 'plan';
+          await this.rpc.request('turn/start', {
+            threadId,
+            input,
+            cwd: dir,
+            ...(prefs.model?.id ? { model: prefs.model.id } : {}),
+            ...(prefs.model?.variant ? { effort: prefs.model.variant } : {}),
+            ...(approvalPolicy ? { approvalPolicy } : {}),
+            ...(isPlan ? { sandboxPolicy: { type: 'readOnly' } } : {}),
+          });
+        }
+      }
+    }
 
     return {
       id,
       sessionID: extId,
       time: { created: entry.time.created },
       type: 'synthetic',
-      delivery: 'queue',
+      delivery: body.delivery || 'queue',
       payload: {
         text: entry.text,
         ...(entry.description ? { description: entry.description } : {}),
@@ -1025,16 +1395,34 @@ export class CodexBridgeRuntime {
   }
 
   async #ensureThreadLoaded(threadId, directory) {
-    if (this.loadedThreads.has(threadId)) return;
+    const devInstructions = this.#buildDeveloperInstructions(threadId);
+    const approvalPolicy = this.#resolveCodexApprovalPolicy(threadId);
+    if (this.loadedThreads.has(threadId)) {
+      if (this.instructionsDirty.has(threadId)) {
+        this.instructionsDirty.delete(threadId);
+        await this.rpc.request('thread/resume', {
+          threadId,
+          ...(directory ? { cwd: normalizeDirectory(directory) } : {}),
+          excludeTurns: true,
+          ...(devInstructions ? { developerInstructions: devInstructions } : {}),
+          ...(approvalPolicy ? { approvalPolicy } : {}),
+        }).catch(() => {});
+      }
+      return;
+    }
+    this.instructionsDirty.delete(threadId);
     await this.rpc.request('thread/resume', {
       threadId,
       ...(directory ? { cwd: normalizeDirectory(directory) } : {}),
       excludeTurns: true,
+      ...(devInstructions ? { developerInstructions: devInstructions } : {}),
+      ...(approvalPolicy ? { approvalPolicy } : {}),
     });
     this.loadedThreads.add(threadId);
   }
 
   async sendPrompt(sessionID, body = {}, directory) {
+    this.#ensureStateLoaded();
     const threadId = this.#toThreadId(sessionID);
     const extId = this.#toSessionId(threadId);
     const dir = this.#dirForSession(threadId, directory);
@@ -1045,10 +1433,6 @@ export class CodexBridgeRuntime {
     this.pendingSynthetic.delete(threadId);
 
     const input = [];
-    const instructions = this.sessionInstructions.get(threadId);
-    if (instructions && instructions.size > 0) {
-      input.push({ type: 'text', text: [...instructions.values()].join('\n\n') });
-    }
     for (const syn of pending) {
       if (syn.text) input.push({ type: 'text', text: syn.text });
     }
@@ -1075,7 +1459,11 @@ export class CodexBridgeRuntime {
     }
 
     const messageId = body.id || `msg_${Date.now()}`;
+    if (body.metadata && typeof body.metadata === 'object') {
+      this.userMetadataById.set(messageId, body.metadata);
+    }
     const delivery = body.delivery || 'queue';
+    const approvalPolicy = this.#resolveCodexApprovalPolicy(threadId);
     const active = this.activeTurns.get(threadId);
     if (active && body.delivery === 'steer') {
       await this.rpc.request('turn/steer', {
@@ -1086,7 +1474,7 @@ export class CodexBridgeRuntime {
       this.eventBus.publish('session.inbox.enqueued', {
         sessionID: extId,
         inboxID: messageId,
-        item: { type: 'user', delivery, payload: { text: body.text || '', files: [] } },
+        item: { type: 'user', delivery, payload: { text: body.text || '', files: [], ...(body.metadata ? { metadata: body.metadata } : {}) } },
       }, { directory: dir });
       this.eventBus.publish('session.inbox.delivered', { sessionID: extId, inboxID: messageId }, { directory: dir });
       return {
@@ -1107,13 +1495,14 @@ export class CodexBridgeRuntime {
       ...(prefs.model?.id ? { model: prefs.model.id } : {}),
       ...(prefs.model?.variant ? { effort: prefs.model.variant } : {}),
       ...(body.id ? { clientUserMessageId: body.id } : {}),
+      ...(approvalPolicy ? { approvalPolicy } : {}),
       ...(isPlan ? { sandboxPolicy: { type: 'readOnly' } } : {}),
     });
 
     this.eventBus.publish('session.inbox.enqueued', {
       sessionID: extId,
       inboxID: messageId,
-      item: { type: 'user', delivery, payload: { text: body.text || '', files: [] } },
+      item: { type: 'user', delivery, payload: { text: body.text || '', files: [], ...(body.metadata ? { metadata: body.metadata } : {}) } },
     }, { directory: dir });
     this.eventBus.publish('session.inbox.delivered', { sessionID: extId, inboxID: messageId }, { directory: dir });
 
@@ -1329,6 +1718,7 @@ export class CodexBridgeRuntime {
   }
 
   putSessionInstruction(sessionID, key, value) {
+    this.#ensureStateLoaded();
     const threadId = this.#toThreadId(sessionID);
     let map = this.sessionInstructions.get(threadId);
     if (!map) {
@@ -1336,14 +1726,21 @@ export class CodexBridgeRuntime {
       this.sessionInstructions.set(threadId, map);
     }
     map.set(key, String(value ?? ''));
+    this.instructionsDirty.add(threadId);
+    this.#persistState();
   }
 
   deleteSessionInstruction(sessionID, key) {
+    this.#ensureStateLoaded();
     const threadId = this.#toThreadId(sessionID);
-    this.sessionInstructions.get(threadId)?.delete(key);
+    if (this.sessionInstructions.get(threadId)?.delete(key)) {
+      this.instructionsDirty.add(threadId);
+      this.#persistState();
+    }
   }
 
   listSessionInstructions(sessionID) {
+    this.#ensureStateLoaded();
     const threadId = this.#toThreadId(sessionID);
     const map = this.sessionInstructions.get(threadId);
     if (!map) return [];
@@ -1455,6 +1852,26 @@ export class CodexBridgeRuntime {
 
   listForms() {
     return [...this.pendingForms.values()].map((f) => f.form);
+  }
+
+  getForm(sessionID, formID) {
+    const extId = this.#toSessionId(this.#toThreadId(sessionID));
+    const entry = this.pendingForms.get(formID);
+    if (!entry || (entry.form.sessionID !== extId && entry.form.sessionID !== sessionID)) {
+      throw new BridgeHttpError(404, 'FormNotFoundError', `Form ${formID} not found`);
+    }
+    return entry.form;
+  }
+
+  async writeTempFile(filePath, buffer, directory) {
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+      throw new BridgeHttpError(400, 'InvalidRequestError', 'path is required');
+    }
+    const baseDir = normalizeDirectory(directory) || this.defaultDirectory;
+    const resolved = path.isAbsolute(filePath) ? path.resolve(filePath) : path.resolve(baseDir, filePath);
+    await fs.promises.mkdir(path.dirname(resolved), { recursive: true });
+    await fs.promises.writeFile(resolved, buffer);
+    return { path: resolved };
   }
 
   replyForm(sessionID, formID, body = {}) {

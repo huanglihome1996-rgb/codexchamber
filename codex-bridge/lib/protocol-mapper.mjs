@@ -46,6 +46,19 @@ export const normalizeDirectory = (dir) => {
   return trimmed.replace(/[\\/]+$/, '');
 };
 
+const isWindowsPath = (dir) => /^[A-Za-z]:[\\/]/.test(dir) || dir.startsWith('\\\\');
+
+export const sameDirectory = (a, b) => {
+  if (!a || !b) return false;
+  const na = normalizeDirectory(a).replace(/\\/g, '/');
+  const nb = normalizeDirectory(b).replace(/\\/g, '/');
+  if (na === nb) return true;
+  if (process.platform === 'win32' || isWindowsPath(a) || isWindowsPath(b)) {
+    return na.toLowerCase() === nb.toLowerCase();
+  }
+  return false;
+};
+
 export const projectIdForDirectory = (dir) => {
   const normalized = normalizeDirectory(dir) || process.cwd();
   const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 12);
@@ -156,7 +169,10 @@ export const mapThreadToSession = (thread, { defaultProviderId = 'openai', defau
   const modelID = localState.model?.id || thread.model || defaultModelId;
   const variant = localState.model?.variant ?? thread.reasoningEffort ?? undefined;
   const id = sessionID || thread.id;
-  const resolvedParentID = parentID || thread.parentThreadId;
+  const resolvedParentID = parentID || localState.parentID || thread.parentThreadId;
+  const archivedAt = typeof localState.archived === 'number' && Number.isFinite(localState.archived)
+    ? localState.archived
+    : (thread.archived === true ? toMs(thread.archivedAt, updated) : undefined);
 
   const session = {
     id,
@@ -172,11 +188,12 @@ export const mapThreadToSession = (thread, { defaultProviderId = 'openai', defau
       created,
       updated,
       ...(localState.viewed ? { viewed: localState.viewed } : {}),
-      ...(localState.archived ? { archived: localState.archived } : {}),
+      ...(archivedAt !== undefined ? { archived: archivedAt } : {}),
     },
   };
   if (resolvedParentID) session.parentID = resolvedParentID;
   if (localState.metadata) session.metadata = localState.metadata;
+  if (Array.isArray(localState.permissions)) session.permissions = localState.permissions;
   if (localState.revert) session.revert = localState.revert;
   return session;
 };
@@ -316,7 +333,7 @@ export const mapToolItem = (item, timestamps = {}) => {
   }
 };
 
-export const mapTurnsToMessages = (thread, { defaultProviderId = 'openai', defaultModelId = 'gpt-5', agent = 'build', syntheticMessages = [] } = {}) => {
+export const mapTurnsToMessages = (thread, { defaultProviderId = 'openai', defaultModelId = 'gpt-5', agent = 'build', syntheticMessages = [], userMetadataById } = {}) => {
   const messages = [...syntheticMessages];
   const turns = Array.isArray(thread?.turns) ? thread.turns : [];
   const providerID = thread?.modelProvider || defaultProviderId;
@@ -331,16 +348,21 @@ export const mapTurnsToMessages = (thread, { defaultProviderId = 'openai', defau
     for (const item of items) {
       if (item.type === 'userMessage') {
         const parts = Array.isArray(item.content) ? item.content : [];
-        const text = parts.filter((p) => p.type === 'text').map((p) => p.text || '').join('\n');
+        const text = parts.filter((p) => p.type === 'text').map((p) => p.text || '').join('\n') || '';
         const files = parts
           .filter((p) => p.type === 'image' && p.url)
           .map((p) => ({ source: { type: 'uri', uri: p.url }, mime: 'image/png' }));
+        const msgId = item.clientId || item.id;
+        const userMeta = userMetadataById instanceof Map
+          ? userMetadataById.get(msgId)
+          : (userMetadataById && typeof userMetadataById === 'object' ? userMetadataById[msgId] : undefined);
         messages.push({
-          id: item.clientId || item.id,
+          id: msgId,
           type: 'user',
           time: { created: startedAt },
           text,
           ...(files.length > 0 ? { files } : {}),
+          ...(userMeta ? { metadata: userMeta } : {}),
         });
         continue;
       }

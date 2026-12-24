@@ -1,3 +1,5 @@
+import { sameDirectory } from './protocol-mapper.mjs';
+
 const HEARTBEAT_INTERVAL_MS = 15_000;
 
 export class OpenCodeEventBus {
@@ -54,7 +56,7 @@ export class OpenCodeEventBus {
     const envelope = this.#buildEnvelope(type, data, directory);
     const frame = `id: ${envelope.id}\ndata: ${JSON.stringify(envelope)}\n\n`;
     for (const client of this.clients) {
-      if (client.directory && directory && client.directory !== directory) continue;
+      if (client.directory && directory && !sameDirectory(client.directory, directory)) continue;
       try {
         client.res.write(frame);
       } catch {

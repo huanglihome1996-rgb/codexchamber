@@ -402,6 +402,90 @@ describe('bridge-server Phase 2 routes', () => {
     const promptAlias = await sdk.session.prompt({ sessionID: 'ses_custom_123', text: 'hello' });
     assert.equal(promptAlias.sessionID, 'ses_custom_123');
 
+    // 9. experimental.job.list returns array (.flatMap works) + cancel
+    const jobs = await sdk.experimental.job.list({ status: 'running', kind: 'shell' });
+    assert.equal(Array.isArray(jobs), true);
+    assert.deepEqual(jobs.flatMap((j) => [j.id]), []);
+    await sdk.experimental.job.cancel({ id: 'job_1', quiet: true });
+
+    // 10. auto permission mode: approvalPolicy='never', immediate auto-respond, inheritance, and flush
+    await sdk.session.update({
+      sessionID: 'ses_custom_123',
+      metadata: { permissions: { mode: 'auto' }, openchamber: { lead: { at: 12345 } } },
+    });
+    await sdk.session.prompt({ sessionID: 'ses_custom_123', text: 'run cmd' });
+    const lastTurnStart = rpcCalls.filter((r) => r.method === 'turn/start').at(-1);
+    assert.equal(lastTurnStart.params.approvalPolicy, 'never');
+
+    // Simulate Codex sending approval request on auto session -> bridge responds immediately without permission.asked
+    transport.emitServerRequest(901, 'item/commandExecution/requestApproval', {
+      threadId: 'thr_eph_1',
+      command: 'echo hi',
+      cwd: tmpDir,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal((await sdk.permission.request.list()).data.length, 0);
+
+    // 11. Lead instructions via developerInstructions (not userMessage) & synthetic({ resume: true })
+    await sdk.experimental.session.instructions.entry.put({
+      sessionID: 'ses_custom_123',
+      key: 'openchamber.lead',
+      value: 'Lead rules here',
+    });
+    await sdk.session.synthetic({
+      sessionID: 'ses_custom_123',
+      text: 'User answered digest',
+      resume: true,
+    });
+    const synTurn = rpcCalls.filter((r) => r.method === 'turn/start').at(-1);
+    assert.equal(synTurn.params.input.some((i) => i.text?.includes('Lead rules here')), false);
+    assert.equal(synTurn.params.input.some((i) => i.text?.includes('User answered digest')), true);
+
+    // 12. session.context, agent.get, provider.get, experimental.file.write, and stubbed endpoints
+    const ctx = await sdk.session.context({ sessionID: 'ses_custom_123' });
+    assert.equal(Array.isArray(ctx), true);
+    const agent = await sdk.agent.get({ agentID: 'build' });
+    assert.equal(agent.data.id, 'build');
+    const prov = await sdk.provider.get({ providerID: 'openai' });
+    assert.equal(prov.data.id, 'openai');
+    const written = await sdk.experimental.file.write({ path: 'note.txt', payload: Buffer.from('hello') });
+    assert.equal(typeof written.data.path, 'string');
+    assert.equal((await sdk.pty.list()).data.length, 0);
+    assert.equal((await sdk.websearch.providers()).data.length, 0);
+    assert.equal((await sdk.plugin.gui({})).data.length, 0);
+    assert.equal((await sdk.plugin.check()).data.length, 1);
+    assert.equal((await sdk.mcp.resource.catalog()).data.length, 0);
+    assert.equal((await sdk.worktree.list({ projectID: 'proj_1' })).data.length, 0);
+    assert.equal((await sdk.reference.list()).data.length, 0);
+    await sdk.session.background({ sessionID: 'ses_custom_123' });
+    await sdk.session.inbox.cancel({ sessionID: 'ses_custom_123', inboxID: 'inb_1' });
+
+    // 13. session.update({ archived: true/false }) & session.list({ archived })
+    await sdk.session.update({ sessionID: 'ses_custom_123', archived: true });
+    const archivedSession = await sdk.session.get({ sessionID: 'ses_custom_123' });
+    assert.equal(typeof archivedSession.time.archived, 'number');
+    const archivedList = await sdk.session.list({ archived: true });
+    assert.equal(archivedList.data.every((s) => typeof s.time.archived === 'number'), true);
+    await sdk.session.update({ sessionID: 'ses_custom_123', archived: false });
+    const unarchivedSession = await sdk.session.get({ sessionID: 'ses_custom_123' });
+    assert.equal(unarchivedSession.time.archived, undefined);
+
+    // 14. Persistence across runtime restart
+    const runtime2 = new CodexBridgeRuntime({ rpc: rpc2Compat(rpc, tmpDir), eventBus: new OpenCodeEventBus(), defaultDirectory: tmpDir });
+    const persistedSession = await runtime2.getSession('ses_custom_123');
+    assert.equal(persistedSession.metadata?.openchamber?.lead?.at, 12345);
+    assert.equal(persistedSession.metadata?.permissions?.mode, 'auto');
+
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 });
+
+function rpc2Compat(rpcClient, codexHome) {
+  return {
+    codexHome,
+    on: () => {},
+    request: (method, params) => rpcClient.request(method, params),
+    respond: () => {},
+    respondError: () => {},
+  };
+}

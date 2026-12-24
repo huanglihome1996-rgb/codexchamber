@@ -2,13 +2,22 @@ import http from 'node:http';
 import { BridgeHttpError } from './bridge-runtime.mjs';
 import { OPENCODE_COMPAT_VERSION, normalizeDirectory } from './protocol-mapper.mjs';
 
-const readJsonBody = async (req) => {
+const readRawBody = async (req) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
-  if (chunks.length === 0) return {};
-  const text = Buffer.concat(chunks).toString('utf8').trim();
+  return Buffer.concat(chunks);
+};
+
+const readJsonBody = async (req) => {
+  const buf = await readRawBody(req);
+  if (buf.length === 0) return {};
+  const text = buf.toString('utf8').trim();
   if (!text) return {};
-  return JSON.parse(text);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new BridgeHttpError(400, 'InvalidRequestError', 'Invalid JSON body');
+  }
 };
 
 const sendJson = (res, status, payload) => {
@@ -67,7 +76,7 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
     if (origin && (cors.length === 0 || cors.includes('*') || cors.includes(origin))) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, x-opencode-directory, x-openchamber-part-shells, x-openchamber-roots-only');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, x-opencode-directory, x-opencode-directory-encoding, x-openchamber-part-shells, x-openchamber-roots-only, x-openchamber-machine-head');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     }
   };
@@ -121,14 +130,44 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/plugin/gui') {
+        sendJson(res, 200, { location: loc, data: [] });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/plugin/check') {
+        sendJson(res, 200, {
+          location: loc,
+          data: [{ id: 'codex-runtime', source: { type: 'builtin' }, features: {}, state: { status: 'active' } }],
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/plugin/update') {
+        sendNoContent(res);
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/agent') {
         sendJson(res, 200, { location: loc, data: runtime.listAgents() });
+        return;
+      }
+
+      const agentMatch = pathname.match(/^\/api\/agent\/([^/]+)$/);
+      if (agentMatch && method === 'GET') {
+        sendJson(res, 200, { location: loc, data: runtime.getAgent(decodeURIComponent(agentMatch[1])) });
         return;
       }
 
       if (method === 'GET' && pathname === '/api/provider') {
         const catalog = await runtime.getCatalog(directory);
         sendJson(res, 200, { location: loc, data: catalog.providers });
+        return;
+      }
+
+      const providerMatch = pathname.match(/^\/api\/provider\/([^/]+)$/);
+      if (providerMatch && method === 'GET') {
+        sendJson(res, 200, { location: loc, data: await runtime.getProvider(decodeURIComponent(providerMatch[1]), directory) });
         return;
       }
 
@@ -148,8 +187,8 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
         return;
       }
 
-      if (pathname === '/api/config') {
-        if (method === 'GET') {
+      if (pathname === '/api/config' || pathname === '/api/experimental/config') {
+        if (method === 'GET' && pathname === '/api/config') {
           sendJson(res, 200, await runtime.getConfigEntries(directory));
           return;
         }
@@ -168,6 +207,11 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
 
       if (method === 'GET' && pathname === '/api/mcp') {
         sendJson(res, 200, { location: loc, data: await runtime.listMcpServers() });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/mcp/resource') {
+        sendJson(res, 200, { location: loc, data: [] });
         return;
       }
 
@@ -265,7 +309,7 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
         }
       }
 
-      if (method === 'GET' && (pathname === '/api/integration' || pathname === '/api/shell')) {
+      if (method === 'GET' && (pathname === '/api/integration' || pathname === '/api/shell' || pathname === '/api/pty' || pathname === '/api/websearch/provider' || pathname === '/api/worktree' || pathname === '/api/reference')) {
         sendJson(res, 200, { location: loc, data: [] });
         return;
       }
@@ -286,8 +330,59 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
       }
 
       if (method === 'GET' && pathname === '/api/experimental/job') {
-        sendJson(res, 200, []);
+        sendJson(res, 200, { data: [] });
         return;
+      }
+
+      if (method === 'POST' && /^\/api\/experimental\/job\/[^/]+\/cancel$/.test(pathname)) {
+        sendNoContent(res);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/experimental/fs/write') {
+        const filePath = url.searchParams.get('path') || '';
+        const buf = await readRawBody(req);
+        const written = await runtime.writeTempFile(filePath, buf, directory);
+        sendJson(res, 200, { location: loc, data: written });
+        return;
+      }
+
+      if ((method === 'POST' || method === 'DELETE') && pathname === '/api/experimental/fs/watch') {
+        sendNoContent(res);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/experimental/migration/v1') {
+        sendJson(res, 200, { status: 'completed', migrated: 0 });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/experimental/flag') {
+        sendJson(res, 200, {});
+        return;
+      }
+
+      const assetMatch = pathname.match(/^\/api\/experimental\/session\/([^/]+)\/asset$/);
+      if (assetMatch && method === 'GET') {
+        sendJson(res, 200, { data: [] });
+        return;
+      }
+
+      const waitMatch = pathname.match(/^\/api\/experimental\/session\/([^/]+)\/wait$/);
+      if (waitMatch && method === 'POST') {
+        sendNoContent(res);
+        return;
+      }
+
+      const shellMatch = pathname.match(/^\/api\/shell\/([^/]+)(?:\/output)?$/);
+      if (shellMatch) {
+        if (method === 'DELETE' && !pathname.endsWith('/output')) {
+          sendNoContent(res);
+          return;
+        }
+        if (method === 'GET') {
+          throw new BridgeHttpError(404, 'ShellNotFoundError', `Shell not found: ${decodeURIComponent(shellMatch[1])}`);
+        }
       }
 
       if (pathname === '/api/debug/location') {
@@ -321,7 +416,11 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
           const limit = Number(url.searchParams.get('limit') || 100);
           const cursor = url.searchParams.get('cursor') || undefined;
           const search = url.searchParams.get('search') || undefined;
-          sendJson(res, 200, await runtime.listSessions({ directory, limit, cursor, search }));
+          const order = url.searchParams.get('order') || undefined;
+          const archivedParam = url.searchParams.get('archived');
+          const archived = archivedParam === 'true' ? true : archivedParam === 'false' ? false : undefined;
+          const parentID = url.searchParams.has('parentID') ? (url.searchParams.get('parentID') || null) : undefined;
+          sendJson(res, 200, await runtime.listSessions({ directory, limit, cursor, search, archived, parentID, order }));
           return;
         }
         if (method === 'POST') {
@@ -384,7 +483,21 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
           return;
         }
         if (sub === 'message' && method === 'GET') {
-          sendJson(res, 200, await runtime.getSessionMessages(sessionID));
+          const limitParam = url.searchParams.get('limit');
+          const limit = limitParam !== null ? Number(limitParam) : undefined;
+          const order = url.searchParams.get('order') || undefined;
+          const cursor = url.searchParams.get('cursor') || undefined;
+          const typeParams = url.searchParams.getAll('type').flatMap((v) => v.split(',')).map((v) => v.trim()).filter(Boolean);
+          sendJson(res, 200, await runtime.getSessionMessages(sessionID, {
+            limit,
+            order,
+            cursor,
+            type: typeParams.length > 0 ? typeParams : undefined,
+          }));
+          return;
+        }
+        if (sub === 'context' && method === 'GET') {
+          sendJson(res, 200, { data: await runtime.getSessionContext(sessionID) });
           return;
         }
         const msgMatch = sub.match(/^message\/([^/]+)$/);
@@ -396,9 +509,17 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
           sendJson(res, 200, { data: [] });
           return;
         }
+        if (/^inbox\/[^/]+$/.test(sub) && (method === 'DELETE' || method === 'PATCH')) {
+          sendNoContent(res);
+          return;
+        }
+        if (sub === 'background' && method === 'POST') {
+          sendNoContent(res);
+          return;
+        }
         if (sub === 'synthetic' && method === 'POST') {
           const body = await readJsonBody(req);
-          sendJson(res, 200, { data: runtime.addSynthetic(sessionID, body) });
+          sendJson(res, 200, { data: await runtime.addSynthetic(sessionID, body, directory) });
           return;
         }
         if (sub === 'prompt' && method === 'POST') {
@@ -496,6 +617,11 @@ export const createBridgeHttpServer = ({ runtime, eventBus, password, cors = [] 
 
         if (sub === 'form' && method === 'GET') {
           sendJson(res, 200, { data: runtime.listSessionForms(sessionID) });
+          return;
+        }
+        const formGetMatch = sub.match(/^form\/([^/]+)$/);
+        if (formGetMatch && method === 'GET') {
+          sendJson(res, 200, { data: runtime.getForm(sessionID, decodeURIComponent(formGetMatch[1])) });
           return;
         }
         const formReplyMatch = sub.match(/^form\/([^/]+)\/reply$/);
