@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const OPENCODE_COMPAT_VERSION = '2.6.6';
 export const CONVERSATION_REVERT_MARKER = 'openchamber:conversation-revert:v1';
@@ -205,13 +206,57 @@ const mapChangeKind = (kind) => {
   return 'modified';
 };
 
+const TOOL_THREAD_ITEM_TYPES = new Set([
+  'commandExecution',
+  'fileChange',
+  'mcpToolCall',
+  'webSearch',
+  'imageView',
+  'dynamicToolCall',
+]);
+
+export const isToolThreadItem = (item) => Boolean(item && TOOL_THREAD_ITEM_TYPES.has(item.type));
+
+const extractDynamicToolOutputText = (item) => {
+  if (item.output !== undefined && item.output !== null) return String(item.output);
+  if (!Array.isArray(item.contentItems)) return '';
+  return item.contentItems
+    .map((c) => (c?.type === 'inputText' ? (c.text || '') : JSON.stringify(c)))
+    .filter(Boolean)
+    .join('\n');
+};
+
 export const mapToolItem = (item, timestamps = {}) => {
-  const created = timestamps.created ?? Date.now();
-  const completed = timestamps.completed ?? created;
-  const baseTime = { created, ran: created, completed };
+  const created = typeof item.startedAtMs === 'number' && Number.isFinite(item.startedAtMs)
+    ? toMs(item.startedAtMs, timestamps.created ?? Date.now())
+    : (timestamps.created ?? Date.now());
+  const running = item.status === 'inProgress' || item.status === 'running' || item.status === 'pending';
+  const completed = running
+    ? undefined
+    : (typeof item.completedAtMs === 'number' && Number.isFinite(item.completedAtMs)
+        ? toMs(item.completedAtMs, timestamps.completed ?? created)
+        : (timestamps.completed ?? created));
+  const baseTime = running
+    ? { created, ran: created }
+    : { created, ran: created, completed };
 
   switch (item.type) {
     case 'commandExecution': {
+      const input = { command: item.command || '', cwd: item.cwd || '' };
+      if (running) {
+        return {
+          type: 'tool',
+          id: item.id,
+          name: 'shell',
+          executed: true,
+          time: baseTime,
+          state: {
+            status: 'running',
+            input,
+            ...(item.aggregatedOutput ? { metadata: { output: item.aggregatedOutput } } : {}),
+          },
+        };
+      }
       const failed = item.status === 'failed' || item.status === 'declined' || (typeof item.exitCode === 'number' && item.exitCode !== 0);
       return {
         type: 'tool',
@@ -222,14 +267,14 @@ export const mapToolItem = (item, timestamps = {}) => {
         state: failed
           ? {
               status: 'error',
-              input: { command: item.command || '', cwd: item.cwd || '' },
+              input,
               error: { type: 'tool', message: `Command exited with code ${item.exitCode ?? item.status}` },
               content: item.aggregatedOutput ? [{ type: 'text', text: item.aggregatedOutput }] : [],
               metadata: { exitCode: item.exitCode ?? null },
             }
           : {
               status: 'completed',
-              input: { command: item.command || '', cwd: item.cwd || '' },
+              input,
               content: item.aggregatedOutput ? [{ type: 'text', text: item.aggregatedOutput }] : [],
               metadata: { exitCode: item.exitCode ?? 0 },
             },
@@ -242,6 +287,21 @@ export const mapToolItem = (item, timestamps = {}) => {
         patch: c.diff || '',
         status: mapChangeKind(c.kind),
       }));
+      const input = { path: files[0]?.file || '' };
+      if (running) {
+        return {
+          type: 'tool',
+          id: item.id,
+          name: 'patch',
+          executed: true,
+          time: baseTime,
+          state: {
+            status: 'running',
+            input,
+            metadata: { files },
+          },
+        };
+      }
       const failed = item.status === 'failed' || item.status === 'declined';
       return {
         type: 'tool',
@@ -252,13 +312,13 @@ export const mapToolItem = (item, timestamps = {}) => {
         state: failed
           ? {
               status: 'error',
-              input: { path: files[0]?.file || '' },
+              input,
               error: { type: 'tool', message: `File change ${item.status}` },
               metadata: { files },
             }
           : {
               status: 'completed',
-              input: { path: files[0]?.file || '' },
+              input,
               content: [{ type: 'text', text: files.map((f) => `${f.status}: ${f.file}`).join('\n') }],
               metadata: { files },
             },
@@ -266,6 +326,20 @@ export const mapToolItem = (item, timestamps = {}) => {
     }
     case 'mcpToolCall': {
       const toolName = item.server ? `${item.server}:${item.tool}` : (item.tool || 'mcp');
+      const input = item.arguments && typeof item.arguments === 'object' ? item.arguments : {};
+      if (running) {
+        return {
+          type: 'tool',
+          id: item.id,
+          name: toolName,
+          executed: true,
+          time: baseTime,
+          state: {
+            status: 'running',
+            input,
+          },
+        };
+      }
       const failed = item.status === 'failed' || Boolean(item.error);
       const outputText = typeof item.result === 'string'
         ? item.result
@@ -279,12 +353,12 @@ export const mapToolItem = (item, timestamps = {}) => {
         state: failed
           ? {
               status: 'error',
-              input: item.arguments && typeof item.arguments === 'object' ? item.arguments : {},
+              input,
               error: { type: 'tool', message: item.error?.message || 'MCP tool failed' },
             }
           : {
               status: 'completed',
-              input: item.arguments && typeof item.arguments === 'object' ? item.arguments : {},
+              input,
               content: outputText ? [{ type: 'text', text: outputText }] : [],
             },
       };
@@ -315,7 +389,23 @@ export const mapToolItem = (item, timestamps = {}) => {
           content: [{ type: 'text', text: `Viewed image: ${item.path || ''}` }],
         },
       };
-    default:
+    default: {
+      const input = item.arguments && typeof item.arguments === 'object' ? item.arguments : {};
+      if (running) {
+        return {
+          type: 'tool',
+          id: item.id,
+          name: item.tool || item.type || 'tool',
+          executed: true,
+          time: baseTime,
+          state: {
+            status: 'running',
+            input,
+          },
+        };
+      }
+      const failed = item.status === 'failed' || item.success === false;
+      const outputText = extractDynamicToolOutputText(item);
       return {
         type: 'tool',
         id: item.id,
@@ -323,25 +413,45 @@ export const mapToolItem = (item, timestamps = {}) => {
         executed: true,
         time: baseTime,
         state: {
-          status: item.status === 'failed' || item.success === false ? 'error' : 'completed',
-          input: item.arguments && typeof item.arguments === 'object' ? item.arguments : {},
-          ...(item.status === 'failed' || item.success === false
+          status: failed ? 'error' : 'completed',
+          input,
+          ...(failed
             ? { error: { type: 'tool', message: 'Tool failed' } }
-            : { content: item.output ? [{ type: 'text', text: String(item.output) }] : [] }),
+            : { content: outputText ? [{ type: 'text', text: outputText }] : [] }),
         },
       };
+    }
   }
 };
 
+const inferImageMime = (uriOrPath) => {
+  if (typeof uriOrPath !== 'string') return 'image/png';
+  if (uriOrPath.startsWith('data:')) {
+    const match = /^data:([^;,]+)/i.exec(uriOrPath);
+    if (match?.[1]) return match[1].toLowerCase();
+  }
+  if (/\.jpe?g$/i.test(uriOrPath)) return 'image/jpeg';
+  if (/\.webp$/i.test(uriOrPath)) return 'image/webp';
+  if (/\.gif$/i.test(uriOrPath)) return 'image/gif';
+  return 'image/png';
+};
+
 export const mapTurnsToMessages = (thread, { defaultProviderId = 'openai', defaultModelId = 'gpt-5', agent = 'build', syntheticMessages = [], userMetadataById } = {}) => {
-  const messages = [...syntheticMessages];
+  const synthetics = [...syntheticMessages].sort((a, b) => (a?.time?.created ?? 0) - (b?.time?.created ?? 0));
+  let synIdx = 0;
+  const messages = [];
   const turns = Array.isArray(thread?.turns) ? thread.turns : [];
   const providerID = thread?.modelProvider || defaultProviderId;
   const modelID = thread?.model || defaultModelId;
 
   for (const turn of turns) {
     const startedAt = toMs(turn.startedAt, toMs(thread.createdAt));
-    const completedAt = turn.completedAt ? toMs(turn.completedAt, startedAt) : undefined;
+    while (synIdx < synthetics.length && (synthetics[synIdx]?.time?.created ?? 0) <= startedAt) {
+      messages.push(synthetics[synIdx++]);
+    }
+    const completedAt = turn.completedAt
+      ? toMs(turn.completedAt, startedAt)
+      : (turn.status !== 'inProgress' ? startedAt : undefined);
     const items = Array.isArray(turn.items) ? turn.items : [];
     const assistantContent = [];
 
@@ -349,9 +459,19 @@ export const mapTurnsToMessages = (thread, { defaultProviderId = 'openai', defau
       if (item.type === 'userMessage') {
         const parts = Array.isArray(item.content) ? item.content : [];
         const text = parts.filter((p) => p.type === 'text').map((p) => p.text || '').join('\n') || '';
-        const files = parts
-          .filter((p) => p.type === 'image' && p.url)
-          .map((p) => ({ source: { type: 'uri', uri: p.url }, mime: 'image/png' }));
+        const files = [];
+        for (const p of parts) {
+          if (p.type === 'image' && p.url) {
+            files.push({ source: { type: 'uri', uri: p.url }, mime: inferImageMime(p.url) });
+          } else if (p.type === 'localImage' && p.path) {
+            let uri = p.path;
+            try { uri = pathToFileURL(p.path).href; } catch { /* keep raw path */ }
+            files.push({ source: { type: 'uri', uri }, mime: inferImageMime(p.path) });
+          }
+        }
+        const skills = parts
+          .filter((p) => p.type === 'skill' && p.name)
+          .map((p) => ({ id: p.name, name: p.name }));
         const msgId = item.clientId || item.id;
         const userMeta = userMetadataById instanceof Map
           ? userMetadataById.get(msgId)
@@ -362,12 +482,13 @@ export const mapTurnsToMessages = (thread, { defaultProviderId = 'openai', defau
           time: { created: startedAt },
           text,
           ...(files.length > 0 ? { files } : {}),
+          ...(skills.length > 0 ? { skills } : {}),
           ...(userMeta ? { metadata: userMeta } : {}),
         });
         continue;
       }
 
-      if (item.type === 'agentMessage') {
+      if (item.type === 'agentMessage' || item.type === 'plan') {
         if (item.text) assistantContent.push({ type: 'text', text: item.text });
         continue;
       }
@@ -387,7 +508,7 @@ export const mapTurnsToMessages = (thread, { defaultProviderId = 'openai', defau
         continue;
       }
 
-      if (item.type === 'commandExecution' || item.type === 'fileChange' || item.type === 'mcpToolCall' || item.type === 'webSearch' || item.type === 'imageView' || item.type === 'dynamicToolCall') {
+      if (isToolThreadItem(item)) {
         assistantContent.push(mapToolItem(item, { created: startedAt, completed: completedAt }));
       }
     }
@@ -399,7 +520,9 @@ export const mapTurnsToMessages = (thread, { defaultProviderId = 'openai', defau
         time: { created: startedAt, ...(completedAt ? { completed: completedAt } : {}) },
         agent,
         model: { providerID, id: modelID },
-        finish: turn.status === 'failed' ? 'error' : turn.status === 'interrupted' ? 'unknown' : 'stop',
+        ...(turn.status !== 'inProgress'
+          ? { finish: turn.status === 'failed' ? 'error' : turn.status === 'interrupted' ? 'unknown' : 'stop' }
+          : {}),
         content: assistantContent,
       };
       if (turn.error?.message) {
@@ -407,6 +530,10 @@ export const mapTurnsToMessages = (thread, { defaultProviderId = 'openai', defau
       }
       messages.push(msg);
     }
+  }
+
+  while (synIdx < synthetics.length) {
+    messages.push(synthetics[synIdx++]);
   }
 
   return messages;
@@ -522,6 +649,21 @@ export const mapFormAnswerToCodex = (answer) => {
   return { answers };
 };
 
+const decodeDataUriText = (uri) => {
+  const comma = uri.indexOf(',');
+  if (comma === -1) return '';
+  const meta = uri.slice(5, comma).toLowerCase();
+  const body = uri.slice(comma + 1);
+  if (meta.includes(';base64')) {
+    return Buffer.from(body, 'base64').toString('utf8');
+  }
+  try {
+    return decodeURIComponent(body);
+  } catch {
+    return body;
+  }
+};
+
 export const mapPromptFilesToCodexInputs = (files) => {
   if (!Array.isArray(files) || files.length === 0) return [];
   const inputs = [];
@@ -542,20 +684,96 @@ export const mapPromptFilesToCodexInputs = (files) => {
     }
     const uri = file?.uri || (file?.source?.type === 'uri' ? file.source.uri : '');
     if (typeof uri !== 'string' || !uri) continue;
-    if (uri.startsWith('data:image/') || /\.(png|jpe?g|gif|webp)$/i.test(file.name || uri)) {
+    const isImage = uri.startsWith('data:image/') || /\.(png|jpe?g|gif|webp)$/i.test(file.name || uri);
+    if (isImage) {
+      if (uri.startsWith('file://')) {
+        try {
+          inputs.push({ type: 'localImage', path: fileURLToPath(uri) });
+          continue;
+        } catch {
+          // Fall back to image URL
+        }
+      }
       inputs.push({ type: 'image', url: uri });
     } else if (uri.startsWith('data:text/')) {
-      const comma = uri.indexOf(',');
-      if (comma !== -1) {
-        const b64 = uri.slice(comma + 1);
-        const decoded = Buffer.from(b64, 'base64').toString('utf8');
-        inputs.push({ type: 'text', text: `[Attached file: ${file.name || 'file'}]\n${decoded}` });
-      }
+      const decoded = decodeDataUriText(uri);
+      inputs.push({ type: 'text', text: `[Attached file: ${file.name || 'file'}]\n${decoded}` });
     } else {
       inputs.push({ type: 'text', text: `[Attached file: ${file.name || uri}]` });
     }
   }
   return inputs;
+};
+
+export const mapPromptFilesToInboxFiles = (files) => {
+  if (!Array.isArray(files) || files.length === 0) return [];
+  const mapped = [];
+  for (const file of files) {
+    const uri = file?.uri
+      || (file?.source?.type === 'uri' ? file.source.uri : '')
+      || (typeof file?.data === 'string' && file.data
+        ? (file.data.startsWith('data:') ? file.data : `data:${file.mime || 'application/octet-stream'};base64,${file.data}`)
+        : '');
+    if (!uri) continue;
+    const mime = typeof file?.mime === 'string' && file.mime ? file.mime : inferImageMime(file?.name || uri);
+    mapped.push({
+      source: { type: 'uri', uri },
+      mime,
+      ...(file?.name ? { name: file.name } : {}),
+    });
+  }
+  return mapped;
+};
+
+export const parseUnifiedDiffToFileDiffs = (diff) => {
+  if (Array.isArray(diff)) return diff;
+  if (typeof diff !== 'string' || !diff.trim()) return [];
+  const normalized = diff.replace(/\r\n/g, '\n');
+  const sections = normalized.split(/(?=^diff --git )/m).filter((s) => s.trim().length > 0);
+  const results = [];
+  for (const section of sections) {
+    const lines = section.split('\n');
+    let file = '';
+    let status = 'modified';
+    let additions = 0;
+    let deletions = 0;
+    let inHunk = false;
+
+    for (const line of lines) {
+      if (line.startsWith('new file mode ')) {
+        status = 'added';
+      } else if (line.startsWith('deleted file mode ')) {
+        status = 'deleted';
+      } else if (line.startsWith('--- ')) {
+        const raw = line.slice(4).trim();
+        if (raw === '/dev/null') status = 'added';
+        else if (!file && raw.startsWith('a/')) file = raw.slice(2);
+      } else if (line.startsWith('+++ ')) {
+        const raw = line.slice(4).trim();
+        if (raw === '/dev/null') status = 'deleted';
+        else file = raw.startsWith('b/') ? raw.slice(2) : raw;
+      } else if (line.startsWith('diff --git ') && !file) {
+        const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+        if (match?.[2]) file = match[2];
+      } else if (line.startsWith('@@ ')) {
+        inHunk = true;
+      } else if (inHunk) {
+        if (line.startsWith('+') && !line.startsWith('+++')) additions += 1;
+        else if (line.startsWith('-') && !line.startsWith('---')) deletions += 1;
+      }
+    }
+
+    if (file || additions > 0 || deletions > 0) {
+      results.push({
+        file: file || 'unknown',
+        patch: section.trimEnd(),
+        additions,
+        deletions,
+        status,
+      });
+    }
+  }
+  return results;
 };
 
 export const resolveTurnIdForMessage = (thread, messageID) => {

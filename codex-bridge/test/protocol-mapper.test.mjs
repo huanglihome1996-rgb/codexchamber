@@ -7,6 +7,8 @@ import {
   mapMcpServerStatus,
   mapModels,
   mapPermissionReplyToCodex,
+  mapPromptFilesToCodexInputs,
+  mapPromptFilesToInboxFiles,
   mapProviders,
   mapSkillList,
   mapThreadToSession,
@@ -14,6 +16,7 @@ import {
   mapTurnsToMessages,
   mapUserInputToForm,
   normalizeDirectory,
+  parseUnifiedDiffToFileDiffs,
   resolveDefaultModel,
   resolveLastTurnIdBeforeMessage,
   resolveTurnIdForMessage,
@@ -129,6 +132,147 @@ describe('protocol-mapper', () => {
     assert.equal(messages[1].type, 'assistant');
     assert.deepEqual(messages[1].model, { providerID: 'openai', id: 'gpt-5' });
     assert.equal(messages[1].content.length, 2);
+  });
+
+  it('sets finite time.completed on settled turns with null completedAt and omits it on inProgress turns', () => {
+    const messages = mapTurnsToMessages({
+      id: 'thr_1',
+      createdAt: 1700000000,
+      turns: [
+        {
+          id: 't_interrupted',
+          status: 'interrupted',
+          startedAt: 1700000001,
+          completedAt: null,
+          items: [
+            { type: 'userMessage', id: 'u1', clientId: 'msg_u1', content: [{ type: 'text', text: 'hi' }] },
+            { type: 'agentMessage', id: 'a1', text: 'partial' },
+          ],
+        },
+        {
+          id: 't_running',
+          status: 'inProgress',
+          startedAt: 1700000010,
+          completedAt: null,
+          items: [
+            { type: 'userMessage', id: 'u2', clientId: 'msg_u2', content: [{ type: 'text', text: 'next' }] },
+            { type: 'agentMessage', id: 'a2', text: 'working' },
+          ],
+        },
+      ],
+    });
+    assert.equal(messages[1].time.completed, 1700000001000);
+    assert.equal(messages[1].finish, 'unknown');
+    assert.equal(messages[3].time.completed, undefined);
+    assert.equal(messages[3].finish, undefined);
+  });
+
+  it('maps inProgress tools to running without time.completed, extracts dynamicToolCall contentItems, and maps plan items', () => {
+    const cmd = mapToolItem({ id: 'c1', type: 'commandExecution', command: 'npm test', status: 'inProgress', startedAtMs: 1700000000500 });
+    assert.equal(cmd.state.status, 'running');
+    assert.equal(cmd.time.completed, undefined);
+    assert.equal(cmd.time.created, 1700000000500);
+
+    const fc = mapToolItem({ id: 'f1', type: 'fileChange', status: 'inProgress', changes: [{ path: 'a.ts', kind: 'update', diff: '' }] });
+    assert.equal(fc.state.status, 'running');
+    assert.equal(fc.time.completed, undefined);
+
+    const mcp = mapToolItem({ id: 'm1', type: 'mcpToolCall', server: 'gh', tool: 'issue', status: 'inProgress', arguments: { id: 1 } });
+    assert.equal(mcp.state.status, 'running');
+    assert.equal(mcp.time.completed, undefined);
+
+    const dynRunning = mapToolItem({ id: 'd1', type: 'dynamicToolCall', tool: 'custom', status: 'inProgress', arguments: { x: 1 } });
+    assert.equal(dynRunning.state.status, 'running');
+    assert.equal(dynRunning.time.completed, undefined);
+
+    const dynDone = mapToolItem({
+      id: 'd2',
+      type: 'dynamicToolCall',
+      tool: 'custom',
+      status: 'completed',
+      arguments: {},
+      contentItems: [{ type: 'inputText', text: 'line1' }, { type: 'inputText', text: 'line2' }],
+    });
+    assert.equal(dynDone.state.status, 'completed');
+    assert.equal(dynDone.state.content[0].text, 'line1\nline2');
+
+    const messages = mapTurnsToMessages({
+      id: 'thr_plan',
+      createdAt: 1700000000,
+      turns: [{
+        id: 't1',
+        status: 'completed',
+        startedAt: 1700000005,
+        completedAt: 1700000006,
+        items: [
+          { type: 'userMessage', id: 'u1', content: [{ type: 'text', text: 'plan it' }] },
+          { type: 'plan', id: 'p1', text: 'Step 1: do X' },
+        ],
+      }],
+    });
+    assert.deepEqual(messages[1].content, [{ type: 'text', text: 'Step 1: do X' }]);
+  });
+
+  it('interleaves syntheticMessages chronologically by time.created', () => {
+    const messages = mapTurnsToMessages(
+      {
+        id: 'thr_syn',
+        createdAt: 1700000000,
+        turns: [
+          { id: 't1', status: 'completed', startedAt: 1700000010, completedAt: 1700000011, items: [{ type: 'userMessage', id: 'u1', content: [{ type: 'text', text: 't1' }] }] },
+          { id: 't2', status: 'completed', startedAt: 1700000030, completedAt: 1700000031, items: [{ type: 'userMessage', id: 'u2', content: [{ type: 'text', text: 't2' }] }] },
+        ],
+      },
+      {
+        syntheticMessages: [
+          { id: 'syn_before', type: 'synthetic', time: { created: 1700000005000 }, text: 'before' },
+          { id: 'syn_mid', type: 'synthetic', time: { created: 1700000020000 }, text: 'mid' },
+          { id: 'syn_after', type: 'synthetic', time: { created: 1700000040000 }, text: 'after' },
+        ],
+      },
+    );
+    assert.deepEqual(messages.map((m) => m.id), ['syn_before', 'u1', 'msg_turn_t1', 'syn_mid', 'u2', 'msg_turn_t2', 'syn_after']);
+  });
+
+  it('parses unified diffs into FileDiffInfo[] and handles non-base64 data URIs and inbox files', () => {
+    const diff = [
+      'diff --git a/src/a.ts b/src/a.ts',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/src/a.ts',
+      '@@ -0,0 +1,2 @@',
+      '+line1',
+      '+line2',
+      'diff --git a/src/b.ts b/src/b.ts',
+      '--- a/src/b.ts',
+      '+++ b/src/b.ts',
+      '@@ -1,2 +1,1 @@',
+      '-old1',
+      '-old2',
+      '+new1',
+      'diff --git a/src/c.ts b/src/c.ts',
+      'deleted file mode 100644',
+      '--- a/src/c.ts',
+      '+++ /dev/null',
+      '@@ -1 +0,0 @@',
+      '-gone',
+    ].join('\n');
+    const parsed = parseUnifiedDiffToFileDiffs(diff);
+    assert.equal(parsed.length, 3);
+    assert.deepEqual(parsed[0], { file: 'src/a.ts', patch: parsed[0].patch, additions: 2, deletions: 0, status: 'added' });
+    assert.deepEqual(parsed[1], { file: 'src/b.ts', patch: parsed[1].patch, additions: 1, deletions: 2, status: 'modified' });
+    assert.deepEqual(parsed[2], { file: 'src/c.ts', patch: parsed[2].patch, additions: 0, deletions: 1, status: 'deleted' });
+
+    const inputs = mapPromptFilesToCodexInputs([
+      { uri: 'data:text/plain,hello%20world', name: 'note.txt' },
+    ]);
+    assert.equal(inputs[0].type, 'text');
+    assert.ok(inputs[0].text.includes('hello world'));
+
+    const inbox = mapPromptFilesToInboxFiles([
+      { uri: 'data:image/png;base64,AAA', name: 'pic.png' },
+    ]);
+    assert.deepEqual(inbox, [{ source: { type: 'uri', uri: 'data:image/png;base64,AAA' }, mime: 'image/png', name: 'pic.png' }]);
   });
 
   it('resolves turn IDs for revert and fork boundaries', () => {

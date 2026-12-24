@@ -8,6 +8,7 @@ import {
   BUILTIN_COMMANDS,
   CONVERSATION_REVERT_MARKER,
   OPENCODE_COMPAT_VERSION,
+  isToolThreadItem,
   mapApprovalToPermission,
   mapCodexTokenUsage,
   mapFormAnswerToCodex,
@@ -15,6 +16,7 @@ import {
   mapModels,
   mapPermissionReplyToCodex,
   mapPromptFilesToCodexInputs,
+  mapPromptFilesToInboxFiles,
   mapProviders,
   mapSkillList,
   mapThreadToSession,
@@ -22,6 +24,7 @@ import {
   mapTurnsToMessages,
   mapUserInputToForm,
   normalizeDirectory,
+  parseUnifiedDiffToFileDiffs,
   projectIdForDirectory,
   resolveDefaultModel,
   resolveLastTurnIdBeforeMessage,
@@ -39,6 +42,25 @@ export class BridgeHttpError extends Error {
     this.extra = extra;
   }
 }
+
+const decodeMessageCursor = (cursor) => {
+  const normalized = String(cursor).replace(/-/g, '+').replace(/_/g, '/');
+  const decoded = JSON.parse(Buffer.from(normalized, 'base64').toString('utf8'));
+  if (
+    !decoded
+    || typeof decoded !== 'object'
+    || typeof decoded.id !== 'string'
+    || decoded.id.length === 0
+    || (decoded.order !== 'asc' && decoded.order !== 'desc')
+    || (decoded.direction !== 'next' && decoded.direction !== 'previous')
+  ) {
+    throw new Error('Invalid cursor');
+  }
+  return decoded;
+};
+
+const encodeMessageCursor = (id, order, direction) =>
+  Buffer.from(JSON.stringify({ id, order, direction })).toString('base64url');
 
 export class CodexBridgeRuntime {
   constructor({
@@ -63,6 +85,7 @@ export class CodexBridgeRuntime {
     this.pendingSynthetic = new Map();
     this.syntheticHistory = new Map();
     this.userMetadataById = new Map();
+    this.userMetadataByThread = new Map();
     this.activeTurns = new Map();
     this.pendingPermissions = new Map();
     this.pendingForms = new Map();
@@ -70,6 +93,7 @@ export class CodexBridgeRuntime {
     this.ephemeralWaiters = new Map();
     this.sessionInstructions = new Map();
     this.threadConfigDirty = new Set();
+    this.threadAppliedPolicies = new Map();
     this.skillPathIndex = new Map();
     this.catalogCache = null;
     this.sessionToThread = new Map();
@@ -90,9 +114,9 @@ export class CodexBridgeRuntime {
 
   #ensureStateLoaded() {
     if (this.stateLoaded) return;
-    this.stateLoaded = true;
     const filePath = this.#stateFilePath();
     if (!filePath) return;
+    this.stateLoaded = true;
     try {
       const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
       if (!raw || typeof raw !== 'object') return;
@@ -111,6 +135,27 @@ export class CodexBridgeRuntime {
           }
         }
       }
+      if (raw.syntheticHistory && typeof raw.syntheticHistory === 'object') {
+        for (const [threadId, entries] of Object.entries(raw.syntheticHistory)) {
+          if (typeof threadId === 'string' && Array.isArray(entries)) {
+            this.syntheticHistory.set(threadId, entries);
+          }
+        }
+      }
+      if (raw.userMetadata && typeof raw.userMetadata === 'object') {
+        for (const [threadId, entries] of Object.entries(raw.userMetadata)) {
+          if (typeof threadId === 'string' && entries && typeof entries === 'object') {
+            const threadMap = new Map();
+            for (const [msgId, meta] of Object.entries(entries)) {
+              if (meta && typeof meta === 'object') {
+                threadMap.set(msgId, meta);
+                this.userMetadataById.set(msgId, meta);
+              }
+            }
+            if (threadMap.size > 0) this.userMetadataByThread.set(threadId, threadMap);
+          }
+        }
+      }
     } catch {
       // Ignore missing or corrupt state file
     }
@@ -119,6 +164,7 @@ export class CodexBridgeRuntime {
   #persistState() {
     const filePath = this.#stateFilePath();
     if (!filePath) return;
+    const tmpPath = `${filePath}.${process.pid}.tmp`;
     try {
       const prefs = {};
       for (const [threadId, value] of this.sessionPrefs.entries()) {
@@ -132,11 +178,22 @@ export class CodexBridgeRuntime {
           instructions[threadId] = Object.fromEntries(map.entries());
         }
       }
-      const tmpPath = `${filePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify({ prefs, instructions }), 'utf8');
+      const syntheticHistory = {};
+      for (const [threadId, entries] of this.syntheticHistory.entries()) {
+        if (Array.isArray(entries) && entries.length > 0) {
+          syntheticHistory[threadId] = entries;
+        }
+      }
+      const userMetadata = {};
+      for (const [threadId, map] of this.userMetadataByThread.entries()) {
+        if (map && map.size > 0) {
+          userMetadata[threadId] = Object.fromEntries(map.entries());
+        }
+      }
+      fs.writeFileSync(tmpPath, JSON.stringify({ prefs, instructions, syntheticHistory, userMetadata }), 'utf8');
       fs.renameSync(tmpPath, filePath);
     } catch {
-      // Ignore persistence errors
+      try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
     }
   }
 
@@ -148,9 +205,9 @@ export class CodexBridgeRuntime {
 
   #ensureAliasesLoaded() {
     if (this.aliasesLoaded) return;
-    this.aliasesLoaded = true;
     const filePath = this.#aliasFilePath();
     if (!filePath) return;
+    this.aliasesLoaded = true;
     try {
       const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
       if (raw && typeof raw === 'object') {
@@ -169,10 +226,12 @@ export class CodexBridgeRuntime {
   #persistAliases() {
     const filePath = this.#aliasFilePath();
     if (!filePath) return;
+    const tmpPath = `${filePath}.${process.pid}.tmp`;
     try {
-      fs.writeFileSync(filePath, JSON.stringify(Object.fromEntries(this.sessionToThread.entries())), 'utf8');
+      fs.writeFileSync(tmpPath, JSON.stringify(Object.fromEntries(this.sessionToThread.entries())), 'utf8');
+      fs.renameSync(tmpPath, filePath);
     } catch {
-      // Ignore persistence errors
+      try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
     }
   }
 
@@ -258,6 +317,18 @@ export class CodexBridgeRuntime {
     }
   }
 
+  #extractLinkedParentID(body) {
+    const candidates = [
+      body?.parentID,
+      body?.metadata?.openchamber?.parentID,
+      body?.metadata?.openchamber?.workflow?.parentSessionId,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+    }
+    return undefined;
+  }
+
   #effectivePermissionMode(threadId, { requestedMode, parentID } = {}) {
     if (requestedMode === 'ask' || requestedMode === 'safety' || requestedMode === 'auto') {
       return requestedMode;
@@ -270,7 +341,9 @@ export class CodexBridgeRuntime {
       const prefs = this.sessionPrefs.get(current);
       const mode = prefs?.metadata?.permissions?.mode;
       if (mode === 'ask' || mode === 'safety' || mode === 'auto') return mode;
-      const parent = prefs?.parentID || prefs?.metadata?.openchamber?.parentID;
+      const parent = prefs?.parentID
+        || prefs?.metadata?.openchamber?.parentID
+        || prefs?.metadata?.openchamber?.workflow?.parentSessionId;
       current = typeof parent === 'string' && parent ? this.#toThreadId(parent) : null;
     }
     return this.#readDefaultPermissionMode();
@@ -279,7 +352,10 @@ export class CodexBridgeRuntime {
   #resolveCodexPolicies(threadId, { requestedMode, parentID, agent } = {}) {
     const mode = this.#effectivePermissionMode(threadId, { requestedMode, parentID });
     const effectiveAgent = agent ?? (threadId ? this.sessionPrefs.get(threadId)?.agent : null) ?? 'build';
-    const approvalPolicy = mode === 'auto' ? 'never' : (mode === 'ask' || mode === 'safety') ? 'on-request' : undefined;
+    let approvalPolicy = mode === 'auto' ? 'never' : (mode === 'ask' || mode === 'safety') ? 'on-request' : undefined;
+    if (!approvalPolicy && threadId && this.threadAppliedPolicies.get(threadId)?.approvalPolicy === 'never') {
+      approvalPolicy = 'on-request';
+    }
     let sandbox;
     let sandboxPolicy;
     if (effectiveAgent === 'plan') {
@@ -317,19 +393,76 @@ export class CodexBridgeRuntime {
     return [...map.values()].filter(Boolean).join('\n\n');
   }
 
-  #flushAutoApprovedPermissions() {
+  #flushResolvedPermissions() {
     for (const [requestID, entry] of [...this.pendingPermissions.entries()]) {
       const threadId = entry.params?.threadId;
       if (!threadId) continue;
-      if (this.#effectivePermissionMode(threadId) !== 'auto') continue;
+      const ruleEffect = this.#evaluateRuleset(threadId, entry.permission.action);
+      let decision = null;
+      if (ruleEffect === 'deny') decision = 'reject';
+      else if (ruleEffect === 'allow') decision = 'once';
+      else if (this.#effectivePermissionMode(threadId) === 'auto') decision = 'always';
+      if (!decision) continue;
       this.pendingPermissions.delete(requestID);
-      const payload = mapPermissionReplyToCodex(entry, 'always');
+      const payload = mapPermissionReplyToCodex(entry, decision);
       this.rpc.respond(entry.rpcId, payload);
       this.eventBus.publish('permission.replied', {
         sessionID: entry.permission.sessionID,
         requestID,
       }, { directory: this.#dirForSession(threadId) });
     }
+  }
+
+  #settlePendingRequestsForThread(threadId) {
+    if (!threadId) return;
+    const dir = this.#dirForSession(threadId);
+    for (const [requestID, entry] of [...this.pendingPermissions.entries()]) {
+      if (entry.params?.threadId !== threadId) continue;
+      this.pendingPermissions.delete(requestID);
+      this.rpc.respond(entry.rpcId, mapPermissionReplyToCodex(entry, 'reject'));
+      this.eventBus.publish('permission.replied', {
+        sessionID: entry.permission.sessionID,
+        requestID,
+      }, { directory: dir });
+    }
+    for (const [formID, entry] of [...this.pendingForms.entries()]) {
+      if (entry.params?.threadId !== threadId) continue;
+      this.pendingForms.delete(formID);
+      this.rpc.respond(entry.rpcId, { answers: {} });
+      this.eventBus.publish('form.cancelled', {
+        sessionID: entry.form.sessionID,
+        id: formID,
+      }, { directory: dir });
+    }
+  }
+
+  #cleanupThreadState(threadId) {
+    const dir = this.#dirForSession(threadId);
+    const extId = this.#toSessionId(threadId);
+    const activeTurn = this.activeTurns.get(threadId);
+    if (activeTurn) {
+      for (const itemState of activeTurn.items.values()) {
+        this.#clearToolProgressTimer(itemState);
+      }
+      this.activeTurns.delete(threadId);
+    }
+    this.#settlePendingRequestsForThread(threadId);
+    this.loadedThreads.delete(threadId);
+    this.threadDirectories.delete(threadId);
+    this.sessionPrefs.delete(threadId);
+    this.sessionInstructions.delete(threadId);
+    this.threadConfigDirty.delete(threadId);
+    this.threadAppliedPolicies.delete(threadId);
+    this.pendingSynthetic.delete(threadId);
+    this.syntheticHistory.delete(threadId);
+    const userMetaMap = this.userMetadataByThread.get(threadId);
+    if (userMetaMap) {
+      for (const msgId of userMetaMap.keys()) this.userMetadataById.delete(msgId);
+      this.userMetadataByThread.delete(threadId);
+    }
+    this.#persistState();
+    this.#deleteSessionAlias(threadId);
+    this.eventBus.publish('session.deleted', { sessionID: extId }, { directory: dir });
   }
 
   #emitToolProgress(threadId, turnState, itemId, itemState) {
@@ -511,14 +644,7 @@ export class CodexBridgeRuntime {
         return;
       }
       case 'thread/deleted': {
-        const sessionID = this.#toSessionId(params.threadId);
-        this.loadedThreads.delete(params.threadId);
-        this.sessionPrefs.delete(params.threadId);
-        this.sessionInstructions.delete(params.threadId);
-        this.threadConfigDirty.delete(params.threadId);
-        this.#persistState();
-        this.#deleteSessionAlias(params.threadId);
-        this.eventBus.publish('session.deleted', { sessionID }, { directory: this.#dirForSession(params.threadId) });
+        this.#cleanupThreadState(params.threadId);
         return;
       }
       case 'skills/changed': {
@@ -542,6 +668,7 @@ export class CodexBridgeRuntime {
         const prefs = this.#getPrefs(params.threadId);
         if (prefs.revert) {
           delete prefs.revert;
+          this.#persistState();
           this.eventBus.publish('session.revert.cleared', { sessionID: this.#toSessionId(params.threadId) }, { directory: this.#dirForSession(params.threadId) });
         }
         return;
@@ -559,7 +686,32 @@ export class CodexBridgeRuntime {
       }
       case 'turn/diff/updated': {
         const prefs = this.#getPrefs(params.threadId);
-        prefs.lastDiffs = Array.isArray(params.diff) ? params.diff : [];
+        prefs.lastDiffs = parseUnifiedDiffToFileDiffs(params.diff);
+        return;
+      }
+      case 'serverRequest/resolved': {
+        const rpcId = params.requestId;
+        if (rpcId === undefined || rpcId === null) return;
+        const permID = `per_${rpcId}`;
+        const permEntry = this.pendingPermissions.get(permID);
+        if (permEntry) {
+          this.pendingPermissions.delete(permID);
+          const dir = this.#dirForSession(permEntry.params?.threadId || params.threadId);
+          this.eventBus.publish('permission.replied', {
+            sessionID: permEntry.permission.sessionID,
+            requestID: permID,
+          }, { directory: dir });
+        }
+        const formID = `frm_${rpcId}`;
+        const formEntry = this.pendingForms.get(formID);
+        if (formEntry) {
+          this.pendingForms.delete(formID);
+          const dir = this.#dirForSession(formEntry.params?.threadId || params.threadId);
+          this.eventBus.publish('form.cancelled', {
+            sessionID: formEntry.form.sessionID,
+            id: formID,
+          }, { directory: dir });
+        }
         return;
       }
       case 'turn/started': {
@@ -606,7 +758,7 @@ export class CodexBridgeRuntime {
         const dir = this.#dirForSession(params.threadId);
         const sessionID = this.#toSessionId(params.threadId);
 
-        if (item.type === 'agentMessage') {
+        if (item.type === 'agentMessage' || item.type === 'plan') {
           const ordinal = turnState.textOrdinal++;
           turnState.items.set(item.id, { kind: 'text', ordinal, text: '' });
           this.eventBus.publish('session.text.started', {
@@ -622,7 +774,14 @@ export class CodexBridgeRuntime {
             assistantMessageID: turnState.assistantMessageID,
             ordinal,
           }, { directory: dir });
-        } else if (item.type !== 'userMessage') {
+        } else if (isToolThreadItem(item)) {
+          if (!turnState.firstTokenEmitted) {
+            turnState.firstTokenEmitted = true;
+            this.eventBus.publish('session.step.first-token', {
+              sessionID,
+              assistantMessageID: turnState.assistantMessageID,
+            }, { directory: dir });
+          }
           const mapped = mapToolItem(item, { created: Date.now() });
           turnState.items.set(item.id, { kind: 'tool', name: mapped.name, output: '' });
           this.eventBus.publish('session.tool.input.started', {
@@ -642,7 +801,8 @@ export class CodexBridgeRuntime {
         }
         return;
       }
-      case 'item/agentMessage/delta': {
+      case 'item/agentMessage/delta':
+      case 'item/plan/delta': {
         const turnState = this.activeTurns.get(params.threadId);
         if (!turnState) return;
         const dir = this.#dirForSession(params.threadId);
@@ -710,12 +870,17 @@ export class CodexBridgeRuntime {
         return;
       }
       case 'item/commandExecution/outputDelta':
-      case 'item/fileChange/outputDelta': {
+      case 'item/fileChange/outputDelta':
+      case 'item/mcpToolCall/progress': {
         const turnState = this.activeTurns.get(params.threadId);
         if (!turnState) return;
         const itemState = turnState.items.get(params.itemId);
         if (!itemState) return;
-        itemState.output = `${itemState.output || ''}${params.delta || ''}`;
+        const chunk = method === 'item/mcpToolCall/progress'
+          ? (params.message ? `${params.message}\n` : '')
+          : (params.delta || '');
+        if (!chunk) return;
+        itemState.output = `${itemState.output || ''}${chunk}`;
         if (this.toolProgressMaxBytes > 0 && itemState.output.length > this.toolProgressMaxBytes) {
           itemState.output = itemState.output.slice(-this.toolProgressMaxBytes);
         }
@@ -742,27 +907,91 @@ export class CodexBridgeRuntime {
         const sessionID = this.#toSessionId(params.threadId);
         const itemState = turnState.items.get(item.id);
 
-        if (item.type === 'agentMessage' && itemState) {
+        if (item.type === 'agentMessage' || item.type === 'plan') {
+          let targetState = itemState;
+          if (!targetState) {
+            if (!turnState.firstTokenEmitted) {
+              turnState.firstTokenEmitted = true;
+              this.eventBus.publish('session.step.first-token', {
+                sessionID,
+                assistantMessageID: turnState.assistantMessageID,
+              }, { directory: dir });
+            }
+            const ordinal = turnState.textOrdinal++;
+            targetState = { kind: 'text', ordinal, text: '' };
+            turnState.items.set(item.id, targetState);
+            this.eventBus.publish('session.text.started', {
+              sessionID,
+              assistantMessageID: turnState.assistantMessageID,
+              ordinal,
+            }, { directory: dir });
+          }
           this.eventBus.publish('session.text.ended', {
             sessionID,
             assistantMessageID: turnState.assistantMessageID,
-            ordinal: itemState.ordinal,
-            text: item.text ?? itemState.text,
+            ordinal: targetState.ordinal,
+            text: item.text ?? targetState.text ?? '',
           }, { directory: dir });
-        } else if (item.type === 'reasoning' && itemState) {
+        } else if (item.type === 'reasoning') {
           const fullText = [
             ...(Array.isArray(item.summary) ? item.summary : []),
             ...(Array.isArray(item.content) ? item.content : []),
-          ].filter(Boolean).join('\n') || itemState.text;
-          this.eventBus.publish('session.reasoning.ended', {
-            sessionID,
-            assistantMessageID: turnState.assistantMessageID,
-            ordinal: itemState.ordinal,
-            text: fullText,
-          }, { directory: dir });
-        } else if (item.type !== 'userMessage') {
+          ].filter(Boolean).join('\n') || itemState?.text || '';
+          let targetState = itemState;
+          if (!targetState && fullText) {
+            if (!turnState.firstTokenEmitted) {
+              turnState.firstTokenEmitted = true;
+              this.eventBus.publish('session.step.first-token', {
+                sessionID,
+                assistantMessageID: turnState.assistantMessageID,
+              }, { directory: dir });
+            }
+            const ordinal = turnState.reasoningOrdinal++;
+            targetState = { kind: 'reasoning', ordinal, text: '' };
+            turnState.items.set(item.id, targetState);
+            this.eventBus.publish('session.reasoning.started', {
+              sessionID,
+              assistantMessageID: turnState.assistantMessageID,
+              ordinal,
+            }, { directory: dir });
+          }
+          if (targetState) {
+            this.eventBus.publish('session.reasoning.ended', {
+              sessionID,
+              assistantMessageID: turnState.assistantMessageID,
+              ordinal: targetState.ordinal,
+              text: fullText,
+            }, { directory: dir });
+          }
+        } else if (isToolThreadItem(item)) {
           this.#clearToolProgressTimer(itemState);
-          const mapped = mapToolItem(item, { created: turnState.startedAt, completed: Date.now() });
+          const effectiveItem = item.type === 'commandExecution' && (item.aggregatedOutput === null || item.aggregatedOutput === undefined || item.aggregatedOutput === '') && itemState?.output
+            ? { ...item, aggregatedOutput: itemState.output }
+            : item;
+          const mapped = mapToolItem(effectiveItem, { created: turnState.startedAt, completed: Date.now() });
+          if (!itemState) {
+            if (!turnState.firstTokenEmitted) {
+              turnState.firstTokenEmitted = true;
+              this.eventBus.publish('session.step.first-token', {
+                sessionID,
+                assistantMessageID: turnState.assistantMessageID,
+              }, { directory: dir });
+            }
+            this.eventBus.publish('session.tool.input.started', {
+              sessionID,
+              assistantMessageID: turnState.assistantMessageID,
+              id: item.id,
+              name: mapped.name,
+            }, { directory: dir });
+            this.eventBus.publish('session.tool.called', {
+              sessionID,
+              assistantMessageID: turnState.assistantMessageID,
+              id: item.id,
+              name: mapped.name,
+              input: mapped.state.input || {},
+              executed: true,
+            }, { directory: dir });
+          }
           if (mapped.state.status === 'error') {
             this.eventBus.publish('session.tool.failed', {
               sessionID,
@@ -800,6 +1029,7 @@ export class CodexBridgeRuntime {
         const status = turn.status;
         const prefs = this.sessionPrefs.get(params.threadId);
         const tokens = prefs?.tokens;
+        if (tokens) this.#persistState();
 
         if (turnState) {
           if (status === 'failed') {
@@ -1156,10 +1386,10 @@ export class CodexBridgeRuntime {
     const providerId = body?.model?.providerID || catalog.defaultProviderId;
     const requestedId = typeof body?.id === 'string' && body.id.trim() ? body.id.trim() : null;
     const requestedMode = body?.metadata?.permissions?.mode;
-    const parentID = typeof body?.parentID === 'string' && body.parentID.trim() ? body.parentID.trim() : undefined;
+    const linkedParentID = this.#extractLinkedParentID(body);
     const { approvalPolicy, sandbox } = this.#resolveCodexPolicies(null, {
       requestedMode,
-      parentID,
+      parentID: linkedParentID,
       agent: body?.agent,
     });
 
@@ -1185,6 +1415,7 @@ export class CodexBridgeRuntime {
 
     this.loadedThreads.add(thread.id);
     this.threadDirectories.set(thread.id, cwd);
+    this.threadAppliedPolicies.set(thread.id, { approvalPolicy, sandbox });
     const prefs = this.#getPrefs(thread.id);
     prefs.directory = cwd;
     if (body?.title) prefs.title = body.title;
@@ -1253,12 +1484,13 @@ export class CodexBridgeRuntime {
       dirty = true;
       this.threadConfigDirty.add(threadId);
       this.eventBus.publish('session.metadata.updated', { sessionID: extId, metadata: body.metadata }, { directory: this.#dirForSession(threadId) });
-      this.#flushAutoApprovedPermissions();
+      this.#flushResolvedPermissions();
     }
     if (body.permissions !== undefined) {
       prefs.permissions = body.permissions;
       dirty = true;
       this.eventBus.publish('session.permissions', { sessionID: extId, permissions: body.permissions }, { directory: this.#dirForSession(threadId) });
+      this.#flushResolvedPermissions();
     }
     if (dirty) this.#persistState();
     if (typeof body.archived === 'boolean') {
@@ -1268,15 +1500,8 @@ export class CodexBridgeRuntime {
 
   async deleteSession(sessionID) {
     const threadId = this.#toThreadId(sessionID);
-    const extId = this.#toSessionId(threadId);
     await this.rpc.request('thread/delete', { threadId });
-    this.loadedThreads.delete(threadId);
-    this.sessionPrefs.delete(threadId);
-    this.sessionInstructions.delete(threadId);
-    this.threadConfigDirty.delete(threadId);
-    this.#persistState();
-    this.#deleteSessionAlias(threadId);
-    this.eventBus.publish('session.deleted', { sessionID: extId }, { directory: this.#dirForSession(threadId) });
+    this.#cleanupThreadState(threadId);
   }
 
   async archiveSession(sessionID, archived) {
@@ -1311,6 +1536,9 @@ export class CodexBridgeRuntime {
     const prefs = this.#getPrefs(threadId);
     const previous = prefs.model;
     prefs.model = model;
+    if (model?.providerID !== previous?.providerID) {
+      this.threadConfigDirty.add(threadId);
+    }
     this.#persistState();
     this.eventBus.publish('session.model.selected', {
       sessionID: extId,
@@ -1363,43 +1591,61 @@ export class CodexBridgeRuntime {
     let decoded = null;
     if (cursor) {
       try {
-        decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+        decoded = decodeMessageCursor(cursor);
       } catch {
         throw new BridgeHttpError(400, 'InvalidCursorError', 'Invalid cursor');
       }
     }
 
-    const effectiveOrder = decoded?.order || order || 'asc';
+    const effectiveOrder = decoded?.order || order || 'desc';
     if (effectiveOrder === 'desc') {
       messages = [...messages].reverse();
     }
 
+    let hasPrevious = false;
+    let hasNext = false;
     if (decoded?.id) {
       const idx = messages.findIndex((m) => m.id === decoded.id);
-      if (idx !== -1) {
+      if (idx === -1) {
+        return { data: [], cursor: {} };
+      }
+      if (decoded.direction === 'previous') {
+        hasNext = idx < messages.length;
+        messages = messages.slice(0, idx);
+      } else {
+        hasPrevious = idx >= 0;
         messages = messages.slice(idx + 1);
       }
     }
 
-    let nextCursor;
     if (typeof limit === 'number' && Number.isFinite(limit) && limit > 0 && messages.length > limit) {
-      messages = messages.slice(0, limit);
-      const last = messages[messages.length - 1];
-      if (last?.id) {
-        nextCursor = Buffer.from(JSON.stringify({ id: last.id, order: effectiveOrder, direction: 'next' })).toString('base64url');
+      if (decoded?.direction === 'previous') {
+        hasPrevious = true;
+        messages = messages.slice(-limit);
+      } else {
+        hasNext = true;
+        messages = messages.slice(0, limit);
       }
     }
 
-    return { data: messages, cursor: nextCursor ? { next: nextCursor } : {} };
+    const cursorObj = {};
+    if (hasPrevious && messages[0]?.id) {
+      cursorObj.previous = encodeMessageCursor(messages[0].id, effectiveOrder, 'previous');
+    }
+    if (hasNext && messages[messages.length - 1]?.id) {
+      cursorObj.next = encodeMessageCursor(messages[messages.length - 1].id, effectiveOrder, 'next');
+    }
+
+    return { data: messages, cursor: cursorObj };
   }
 
   async getSessionContext(sessionID) {
-    const { data } = await this.getSessionMessages(sessionID);
+    const { data } = await this.getSessionMessages(sessionID, { order: 'asc' });
     return data;
   }
 
   async getSessionMessage(sessionID, messageID) {
-    const { data } = await this.getSessionMessages(sessionID);
+    const { data } = await this.getSessionMessages(sessionID, { order: 'asc' });
     const found = data.find((m) => m.id === messageID);
     if (!found) throw new BridgeHttpError(404, 'MessageNotFoundError', `Message ${messageID} not found`);
     return found;
@@ -1426,6 +1672,7 @@ export class CodexBridgeRuntime {
     const history = this.syntheticHistory.get(threadId) || [];
     history.push(entry);
     this.syntheticHistory.set(threadId, history);
+    this.#persistState();
 
     this.eventBus.publish('session.synthetic', {
       sessionID: extId,
@@ -1480,17 +1727,26 @@ export class CodexBridgeRuntime {
   async #ensureThreadLoaded(threadId, directory) {
     const devInstructions = this.#buildDeveloperInstructions(threadId);
     const { approvalPolicy, sandbox } = this.#resolveCodexPolicies(threadId);
+    const prefs = this.sessionPrefs.get(threadId);
+    const applied = this.threadAppliedPolicies.get(threadId);
+    const policyChanged = !applied
+      || applied.approvalPolicy !== approvalPolicy
+      || applied.sandbox !== sandbox;
+
     if (this.loadedThreads.has(threadId)) {
-      if (this.threadConfigDirty.has(threadId)) {
+      if (this.threadConfigDirty.has(threadId) || policyChanged) {
         this.threadConfigDirty.delete(threadId);
         await this.rpc.request('thread/resume', {
           threadId,
           ...(directory ? { cwd: normalizeDirectory(directory) } : {}),
           excludeTurns: true,
+          ...(prefs?.model?.id ? { model: prefs.model.id } : {}),
+          ...(prefs?.model?.providerID ? { modelProvider: prefs.model.providerID } : {}),
           ...(devInstructions ? { developerInstructions: devInstructions } : {}),
           ...(approvalPolicy ? { approvalPolicy } : {}),
           ...(sandbox ? { sandbox } : {}),
         }).catch(() => {});
+        this.threadAppliedPolicies.set(threadId, { approvalPolicy, sandbox });
       }
       return;
     }
@@ -1499,11 +1755,14 @@ export class CodexBridgeRuntime {
       threadId,
       ...(directory ? { cwd: normalizeDirectory(directory) } : {}),
       excludeTurns: true,
+      ...(prefs?.model?.id ? { model: prefs.model.id } : {}),
+      ...(prefs?.model?.providerID ? { modelProvider: prefs.model.providerID } : {}),
       ...(devInstructions ? { developerInstructions: devInstructions } : {}),
       ...(approvalPolicy ? { approvalPolicy } : {}),
       ...(sandbox ? { sandbox } : {}),
     });
     this.loadedThreads.add(threadId);
+    this.threadAppliedPolicies.set(threadId, { approvalPolicy, sandbox });
   }
 
   async sendPrompt(sessionID, body = {}, directory) {
@@ -1526,6 +1785,7 @@ export class CodexBridgeRuntime {
     }
     input.push(...mapPromptFilesToCodexInputs(body.files));
 
+    const inboxSkills = [];
     if (Array.isArray(body.skills) && body.skills.length > 0) {
       const available = await this.listSkills(dir);
       const byId = new Map(available.map((s) => [s.id, s]));
@@ -1533,61 +1793,82 @@ export class CodexBridgeRuntime {
         const id = ref?.id;
         const skill = id ? byId.get(id) : undefined;
         if (!skill || !skill.path) {
+          this.pendingSynthetic.set(threadId, pending);
           throw new BridgeHttpError(400, 'InvalidRequestError', `Skill not found: ${id || ''}`);
         }
         input.push({ type: 'skill', name: skill.name, path: skill.path });
+        inboxSkills.push({ id: skill.id, name: skill.name });
       }
     }
 
     if (input.length === 0) {
+      this.pendingSynthetic.set(threadId, pending);
       throw new BridgeHttpError(400, 'InvalidRequestError', 'Prompt cannot be empty');
     }
 
     const messageId = body.id || `msg_${Date.now()}`;
     if (body.metadata && typeof body.metadata === 'object') {
       this.userMetadataById.set(messageId, body.metadata);
+      let threadMap = this.userMetadataByThread.get(threadId);
+      if (!threadMap) {
+        threadMap = new Map();
+        this.userMetadataByThread.set(threadId, threadMap);
+      }
+      threadMap.set(messageId, body.metadata);
+      this.#persistState();
     }
     const delivery = body.delivery || 'queue';
-    const { approvalPolicy, sandboxPolicy } = this.#resolveCodexPolicies(threadId);
+    const { approvalPolicy, sandbox, sandboxPolicy } = this.#resolveCodexPolicies(threadId);
+    const inboxFiles = mapPromptFilesToInboxFiles(body.files);
     const active = this.activeTurns.get(threadId);
-    if (active && body.delivery === 'steer') {
-      await this.rpc.request('turn/steer', {
-        threadId,
-        expectedTurnId: active.turnId,
-        input,
-      });
-      this.eventBus.publish('session.inbox.enqueued', {
-        sessionID: extId,
-        inboxID: messageId,
-        item: { type: 'user', delivery, payload: { text: body.text || '', files: [], ...(body.metadata ? { metadata: body.metadata } : {}) } },
-      }, { directory: dir });
-      this.eventBus.publish('session.inbox.delivered', { sessionID: extId, inboxID: messageId }, { directory: dir });
-      return {
-        id: messageId,
-        sessionID: extId,
-        time: { created: Date.now() },
-        type: 'user',
-        delivery,
-        payload: { text: body.text || '' },
-      };
-    }
-
-    await this.rpc.request('turn/start', {
-      threadId,
-      input,
-      cwd: dir,
-      ...(prefs.model?.id ? { model: prefs.model.id } : {}),
-      ...(prefs.model?.variant ? { effort: prefs.model.variant } : {}),
-      ...(body.id ? { clientUserMessageId: body.id } : {}),
-      ...(approvalPolicy ? { approvalPolicy } : {}),
-      ...(sandboxPolicy ? { sandboxPolicy } : {}),
-    });
 
     this.eventBus.publish('session.inbox.enqueued', {
       sessionID: extId,
       inboxID: messageId,
-      item: { type: 'user', delivery, payload: { text: body.text || '', files: [], ...(body.metadata ? { metadata: body.metadata } : {}) } },
+      item: {
+        type: 'user',
+        delivery,
+        payload: {
+          text: body.text || '',
+          files: inboxFiles,
+          ...(inboxSkills.length > 0 ? { skills: inboxSkills } : {}),
+          ...(body.metadata ? { metadata: body.metadata } : {}),
+        },
+      },
     }, { directory: dir });
+
+    try {
+      if (active && body.delivery === 'steer') {
+        await this.rpc.request('turn/steer', {
+          threadId,
+          expectedTurnId: active.turnId,
+          input,
+        });
+      } else {
+        await this.rpc.request('turn/start', {
+          threadId,
+          input,
+          cwd: dir,
+          ...(prefs.model?.id ? { model: prefs.model.id } : {}),
+          ...(prefs.model?.variant ? { effort: prefs.model.variant } : {}),
+          ...(body.id ? { clientUserMessageId: body.id } : {}),
+          ...(approvalPolicy ? { approvalPolicy } : {}),
+          ...(sandboxPolicy ? { sandboxPolicy } : {}),
+        });
+        this.threadAppliedPolicies.set(threadId, { approvalPolicy, sandbox });
+      }
+    } catch (error) {
+      if (pending.length > 0) {
+        const currentPending = this.pendingSynthetic.get(threadId) || [];
+        this.pendingSynthetic.set(threadId, [...pending, ...currentPending]);
+      }
+      this.eventBus.publish('session.inbox.cancelled', {
+        sessionID: extId,
+        inboxID: messageId,
+      }, { directory: dir });
+      throw error;
+    }
+
     this.eventBus.publish('session.inbox.delivered', { sessionID: extId, inboxID: messageId }, { directory: dir });
 
     return {
@@ -1637,27 +1918,76 @@ export class CodexBridgeRuntime {
   }
 
   async forkSession(sessionID, { before, id: requestedId } = {}) {
+    this.#ensureStateLoaded();
     const threadId = this.#toThreadId(sessionID);
     const extParentId = this.#toSessionId(threadId);
     const catalog = this.catalogCache || await this.getCatalog();
+    const parentPrefs = this.sessionPrefs.get(threadId) || {};
+    const dir = this.#dirForSession(threadId);
+    const { approvalPolicy, sandbox } = this.#resolveCodexPolicies(threadId);
+    const devInstructions = this.#buildDeveloperInstructions(threadId);
+
     let lastTurnId;
     if (before) {
       const readRes = await this.rpc.request('thread/read', { threadId, includeTurns: true }).catch(() => null);
       if (readRes?.thread) lastTurnId = resolveLastTurnIdBeforeMessage(readRes.thread, before);
     }
-    const res = await this.rpc.request('thread/fork', {
-      threadId,
-      ...(lastTurnId ? { lastTurnId } : {}),
-    });
+
+    this.creatingSessionDepth += 1;
+    let res;
+    try {
+      res = await this.rpc.request('thread/fork', {
+        threadId,
+        cwd: dir,
+        ...(lastTurnId ? { lastTurnId } : {}),
+        ...(parentPrefs.model?.id ? { model: parentPrefs.model.id } : {}),
+        ...(parentPrefs.model?.providerID ? { modelProvider: parentPrefs.model.providerID } : {}),
+        ...(devInstructions ? { developerInstructions: devInstructions } : {}),
+        ...(approvalPolicy ? { approvalPolicy } : {}),
+        ...(sandbox ? { sandbox } : {}),
+      });
+      if (typeof requestedId === 'string' && requestedId.trim() && res?.thread?.id) {
+        this.#bindSessionAlias(requestedId.trim(), res.thread.id);
+      }
+    } finally {
+      this.creatingSessionDepth = Math.max(0, this.creatingSessionDepth - 1);
+    }
+
     const thread = res?.thread;
     if (!thread?.id) throw new BridgeHttpError(500, 'UnknownError', 'Failed to fork thread');
-    if (typeof requestedId === 'string' && requestedId.trim()) {
-      this.#bindSessionAlias(requestedId.trim(), thread.id);
-    }
     const extChildId = this.#toSessionId(thread.id);
     this.loadedThreads.add(thread.id);
-    const dir = this.#dirForSession(threadId);
     this.threadDirectories.set(thread.id, dir);
+    this.threadAppliedPolicies.set(thread.id, { approvalPolicy, sandbox });
+
+    const childPrefs = this.#getPrefs(thread.id);
+    childPrefs.directory = dir;
+    childPrefs.parentID = extParentId;
+    if (parentPrefs.agent) childPrefs.agent = parentPrefs.agent;
+    if (parentPrefs.model) childPrefs.model = { ...parentPrefs.model };
+    if (parentPrefs.metadata !== undefined) {
+      childPrefs.metadata = JSON.parse(JSON.stringify(parentPrefs.metadata));
+    }
+    if (Array.isArray(parentPrefs.permissions)) {
+      childPrefs.permissions = [...parentPrefs.permissions];
+    }
+    const parentInstructions = this.sessionInstructions.get(threadId);
+    if (parentInstructions && parentInstructions.size > 0) {
+      this.sessionInstructions.set(thread.id, new Map(parentInstructions.entries()));
+    }
+    this.#persistState();
+
+    if (this.deferredThreadStarted.has(thread.id)) {
+      this.deferredThreadStarted.delete(thread.id);
+      this.#emitSessionCreated(thread);
+    }
+    if (this.creatingSessionDepth === 0 && this.deferredThreadStarted.size > 0) {
+      for (const deferred of this.deferredThreadStarted.values()) {
+        this.#emitSessionCreated(deferred);
+      }
+      this.deferredThreadStarted.clear();
+    }
+
     this.eventBus.publish('session.forked', {
       sessionID: extChildId,
       parentID: extParentId,
@@ -1668,6 +1998,7 @@ export class CodexBridgeRuntime {
       parentID: extParentId,
       defaultProviderId: catalog.defaultProviderId,
       defaultModelId: catalog.defaultModel?.id,
+      localState: childPrefs,
     });
   }
 
@@ -1679,6 +2010,7 @@ export class CodexBridgeRuntime {
       ? { messageID, partID: CONVERSATION_REVERT_MARKER }
       : { messageID };
     prefs.revert = revert;
+    this.#persistState();
     this.eventBus.publish('session.revert.staged', { sessionID: extId, revert }, { directory: this.#dirForSession(threadId) });
     return revert;
   }
@@ -1698,6 +2030,7 @@ export class CodexBridgeRuntime {
     }
     const revert = { messageID, partID: CONVERSATION_REVERT_MARKER };
     prefs.revert = revert;
+    this.#persistState();
     this.eventBus.publish('session.revert.staged', { sessionID: extId, revert }, { directory: this.#dirForSession(threadId) });
     return revert;
   }
@@ -1707,6 +2040,7 @@ export class CodexBridgeRuntime {
     const extId = this.#toSessionId(threadId);
     const prefs = this.#getPrefs(threadId);
     delete prefs.revert;
+    this.#persistState();
     this.eventBus.publish('session.revert.cleared', { sessionID: extId }, { directory: this.#dirForSession(threadId) });
   }
 
@@ -1723,6 +2057,7 @@ export class CodexBridgeRuntime {
       await this.rpc.request('thread/revert', { threadId, beforeTurnId });
     }
     delete prefs.revert;
+    this.#persistState();
     this.eventBus.publish('session.revert.committed', {
       sessionID: extId,
       to: staged.messageID,
@@ -1736,6 +2071,7 @@ export class CodexBridgeRuntime {
     this.threadDirectories.set(threadId, dir);
     const prefs = this.#getPrefs(threadId);
     prefs.directory = dir;
+    this.#persistState();
     this.eventBus.publish('session.moved', {
       sessionID: extId,
       projectID: projectIdForDirectory(dir),
@@ -1944,7 +2280,7 @@ export class CodexBridgeRuntime {
     if (!entry || (entry.form.sessionID !== extId && entry.form.sessionID !== sessionID)) {
       throw new BridgeHttpError(404, 'FormNotFoundError', `Form ${formID} not found`);
     }
-    return entry.form;
+    return { ...entry.form, state: { status: 'pending' } };
   }
 
   async writeTempFile(filePath, buffer, directory) {

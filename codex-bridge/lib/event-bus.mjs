@@ -25,6 +25,8 @@ export class OpenCodeEventBus {
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
+    res.flushHeaders?.();
+    res.socket?.setNoDelay?.(true);
 
     const client = { res, directory: directory || null };
     this.clients.add(client);

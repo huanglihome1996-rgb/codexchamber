@@ -444,6 +444,25 @@ describe('bridge-server Phase 2 routes', () => {
     // 12. session.context, agent.get, provider.get, experimental.file.write, and stubbed endpoints
     const ctx = await sdk.session.context({ sessionID: 'ses_custom_123' });
     assert.equal(Array.isArray(ctx), true);
+    assert.deepEqual(ctx.slice(-5, -1).map((m) => m.id), ['msg_1', 'msg_turn_t1', 'msg_2', 'msg_turn_t2']);
+
+    // Default message list order is newest-first (desc) matching OpenCode 2.6.6
+    const descPage1 = await sdk.message.list({ sessionID: 'ses_custom_123', limit: 2 });
+    assert.equal(descPage1.data.length, 2);
+    assert.equal(descPage1.data[1].id, 'msg_turn_t2');
+    assert.ok(descPage1.cursor.next);
+    const descPage2 = await sdk.message.list({ sessionID: 'ses_custom_123', limit: 2, cursor: descPage1.cursor.next });
+    assert.deepEqual(descPage2.data.map((m) => m.id), ['msg_2', 'msg_turn_t1']);
+    assert.ok(descPage2.cursor.next);
+
+    // Standard base64 cursor (btoa) is accepted alongside base64url
+    const b64Cursor = Buffer.from(JSON.stringify({ id: 'msg_2', order: 'desc', direction: 'next' })).toString('base64');
+    const b64Page = await sdk.message.list({ sessionID: 'ses_custom_123', limit: 2, cursor: b64Cursor });
+    assert.deepEqual(b64Page.data.map((m) => m.id), ['msg_turn_t1', 'msg_1']);
+
+    // Explicit order=asc returns oldest-first
+    const ascPage = await sdk.message.list({ sessionID: 'ses_custom_123', order: 'asc' });
+    assert.deepEqual(ascPage.data.slice(-5, -1).map((m) => m.id), ['msg_1', 'msg_turn_t1', 'msg_2', 'msg_turn_t2']);
     const agent = await sdk.agent.get({ agentID: 'build' });
     assert.equal(agent.data.id, 'build');
     const prov = await sdk.provider.get({ providerID: 'openai' });
@@ -682,6 +701,244 @@ describe('bridge-server permission/sandbox sync and tool progress throttling', (
       for (const evt of progressEvents) {
         assert.ok(evt.data.metadata.output.length <= 1024);
       }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('bridge-server audit regression tests', () => {
+  let server;
+  let eventBus;
+  let rpc;
+
+  afterEach(async () => {
+    eventBus?.close();
+    if (server) await new Promise((r) => server.close(r));
+    rpc?.close();
+  });
+
+  it('validates cursors, supports previous pagination, handles non-streamed items, plan/mcpToolCall/serverRequest/resolved, unified diff, inbox ordering, fork inheritance, and state persistence', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-audit-'));
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    fs.writeFileSync(settingsPath, JSON.stringify({ permissionDefaultMode: 'ask' }), 'utf8');
+
+    const rpcCalls = [];
+    let threadCounter = 0;
+    let failNextTurnStart = false;
+    let transport;
+
+    transport = createFakeTransport((msg, reply) => {
+      if (msg.method) rpcCalls.push({ method: msg.method, params: msg.params });
+      if (!msg.method && msg.id !== undefined) return;
+      switch (msg.method) {
+        case 'initialize':
+          reply({ id: msg.id, result: { codexHome: tmpDir, userAgent: 'codexchamber' } });
+          break;
+        case 'modelProvider/list':
+          reply({ id: msg.id, result: { data: [{ id: 'openai', name: 'OpenAI' }], defaultProviderId: 'openai' } });
+          break;
+        case 'model/list':
+          reply({ id: msg.id, result: { data: [{ id: 'gpt-5', displayName: 'GPT-5', isDefault: true }] } });
+          break;
+        case 'config/read':
+          reply({ id: msg.id, result: { config: { model: 'gpt-5' } } });
+          break;
+        case 'thread/start': {
+          threadCounter += 1;
+          reply({ id: msg.id, result: { thread: { id: `thr_a_${threadCounter}`, cwd: tmpDir, createdAt: 1700000000, updatedAt: 1700000000 } } });
+          break;
+        }
+        case 'thread/fork':
+          reply({ id: msg.id, result: { thread: { id: 'thr_forked_1', cwd: tmpDir, createdAt: 1700000000, updatedAt: 1700000000 } } });
+          break;
+        case 'thread/read':
+          reply({
+            id: msg.id,
+            result: {
+              thread: {
+                id: msg.params.threadId,
+                cwd: tmpDir,
+                createdAt: 1700000000,
+                updatedAt: 1700000000,
+                turns: [
+                  { id: 't1', status: 'completed', startedAt: 1700000010, completedAt: 1700000011, items: [{ type: 'userMessage', id: 'u1', clientId: 'm1', content: [{ type: 'text', text: '1' }] }] },
+                  { id: 't2', status: 'completed', startedAt: 1700000020, completedAt: 1700000021, items: [{ type: 'userMessage', id: 'u2', clientId: 'm2', content: [{ type: 'text', text: '2' }] }] },
+                ],
+              },
+            },
+          });
+          break;
+        case 'turn/start':
+          if (failNextTurnStart) {
+            failNextTurnStart = false;
+            reply({ id: msg.id, error: { code: -32000, message: 'turn/start failed' } });
+            break;
+          }
+          reply({ id: msg.id, result: { turn: { id: `turn_${rpcCalls.length}`, status: 'inProgress', items: [] } } });
+          break;
+        default:
+          reply({ id: msg.id, result: {} });
+      }
+    });
+
+    rpc = new CodexRpcClient({ transport });
+    await rpc.start();
+    eventBus = new OpenCodeEventBus();
+    const runtime = new CodexBridgeRuntime({
+      rpc,
+      eventBus,
+      defaultDirectory: tmpDir,
+      openchamberSettingsPath: settingsPath,
+      toolProgressThrottleMs: 100,
+    });
+    server = createBridgeHttpServer({ runtime, eventBus });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+    const headers = { 'Content-Type': 'application/json', 'x-opencode-directory': encodeURIComponent(tmpDir) };
+
+    try {
+      const { OpenCode } = await import('@opencode/client');
+      const sdk = OpenCode.make({ baseUrl: base, headers: { 'x-opencode-directory': encodeURIComponent(tmpDir) } });
+
+      // 1. Cursor validation & previous pagination
+      const s1 = await sdk.session.create({ title: 'Audit' });
+      const bad1 = await fetch(`${base}/api/session/${s1.id}/message?cursor=${encodeURIComponent(Buffer.from('123').toString('base64url'))}`, { headers });
+      assert.equal(bad1.status, 400);
+      const bad2 = await fetch(`${base}/api/session/${s1.id}/message?cursor=${encodeURIComponent(Buffer.from('{}').toString('base64url'))}`, { headers });
+      assert.equal(bad2.status, 400);
+
+      const missingAnchor = await sdk.message.list({
+        sessionID: s1.id,
+        cursor: Buffer.from(JSON.stringify({ id: 'nonexistent', order: 'desc', direction: 'next' })).toString('base64url'),
+      });
+      assert.deepEqual(missingAnchor.data, []);
+      assert.deepEqual(missingAnchor.cursor, {});
+
+      const page1 = await sdk.message.list({ sessionID: s1.id, limit: 2 });
+      const page2 = await sdk.message.list({ sessionID: s1.id, limit: 2, cursor: page1.cursor.next });
+      assert.ok(page2.cursor.previous);
+      const back = await sdk.message.list({ sessionID: s1.id, limit: 2, cursor: page2.cursor.previous });
+      assert.deepEqual(back.data.map((m) => m.id), page1.data.map((m) => m.id));
+
+      // 2. Non-streamed item/completed, plan streaming, mcpToolCall/progress, serverRequest/resolved, unified diff
+      const sseController = new AbortController();
+      const sseRes = await fetch(`${base}/api/event`, { headers, signal: sseController.signal });
+      const reader = sseRes.body.getReader();
+      const decoder = new TextDecoder();
+      const events = [];
+      let stopSse = false;
+      const readLoop = (async () => {
+        let buf = '';
+        while (!stopSse) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf('\n\n')) !== -1) {
+            const block = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            const dataLine = block.split('\n').find((l) => l.startsWith('data:'));
+            if (dataLine) events.push(JSON.parse(dataLine.slice(5).trim()));
+          }
+          if (events.some((e) => e.type === 'session.execution.succeeded')) stopSse = true;
+        }
+      })();
+
+      transport.emitNotification('turn/started', { threadId: s1.id, turn: { id: 't_live' } });
+      transport.emitNotification('item/completed', { threadId: s1.id, item: { id: 'r_ns', type: 'reasoning', content: ['reason'] } });
+      transport.emitNotification('item/completed', { threadId: s1.id, item: { id: 'a_ns', type: 'agentMessage', text: 'hello' } });
+      transport.emitNotification('item/started', { threadId: s1.id, item: { id: 'p_1', type: 'plan' } });
+      transport.emitNotification('item/plan/delta', { threadId: s1.id, itemId: 'p_1', delta: 'step 1' });
+      transport.emitNotification('item/completed', { threadId: s1.id, item: { id: 'p_1', type: 'plan', text: 'step 1' } });
+      transport.emitNotification('item/started', { threadId: s1.id, item: { id: 'mcp_1', type: 'mcpToolCall', server: 'gh', tool: 'list' } });
+      transport.emitNotification('item/mcpToolCall/progress', { threadId: s1.id, itemId: 'mcp_1', message: 'fetching...' });
+      transport.emitNotification('item/completed', { threadId: s1.id, item: { id: 'mcp_1', type: 'mcpToolCall', server: 'gh', tool: 'list', status: 'completed', result: 'ok' } });
+
+      transport.emitServerRequest(501, 'item/commandExecution/requestApproval', { threadId: s1.id, command: 'ls' });
+      transport.emitServerRequest(502, 'item/tool/requestUserInput', { threadId: s1.id, questions: [{ id: 'q1', header: 'H', question: 'Q' }] });
+      await new Promise((r) => setTimeout(r, 20));
+      const formDetail = await sdk.session.form.get({ sessionID: s1.id, formID: 'frm_502' });
+      assert.deepEqual(formDetail.state, { status: 'pending' });
+      transport.emitNotification('serverRequest/resolved', { threadId: s1.id, requestId: 501 });
+      transport.emitNotification('serverRequest/resolved', { threadId: s1.id, requestId: 502 });
+
+      transport.emitNotification('turn/diff/updated', {
+        threadId: s1.id,
+        turnId: 't_live',
+        diff: 'diff --git a/foo.js b/foo.js\n--- a/foo.js\n+++ b/foo.js\n@@ -1 +1 @@\n-a\n+b\n',
+      });
+      transport.emitNotification('turn/completed', { threadId: s1.id, turn: { id: 't_live', status: 'completed' } });
+
+      await readLoop;
+      sseController.abort();
+
+      assert.ok(events.some((e) => e.type === 'session.reasoning.ended' && e.data.text === 'reason'));
+      assert.ok(events.some((e) => e.type === 'session.text.ended' && e.data.text === 'hello'));
+      assert.ok(events.some((e) => e.type === 'session.text.delta' && e.data.delta === 'step 1'));
+      assert.ok(events.some((e) => e.type === 'session.tool.progress' && e.data.metadata.output.includes('fetching...')));
+      assert.ok(!events.some((e) => e.type === 'session.tool.success' && (e.data.id === 'r_ns' || e.data.id === 'a_ns')));
+      assert.ok(events.some((e) => e.type === 'permission.replied' && e.data.requestID === 'per_501'));
+      assert.ok(events.some((e) => e.type === 'form.cancelled' && e.data.id === 'frm_502'));
+      assert.equal((await sdk.permission.request.list()).data.length, 0);
+      assert.equal((await sdk.form.list()).data.length, 0);
+
+      const diffs = await sdk.session.diff({ sessionID: s1.id });
+      assert.equal(diffs.length, 1);
+      assert.equal(diffs[0].file, 'foo.js');
+      assert.equal(diffs[0].additions, 1);
+      assert.equal(diffs[0].deletions, 1);
+
+      // 3. sendPrompt inbox cancellation on turn/start failure
+      failNextTurnStart = true;
+      await assert.rejects(() => sdk.session.prompt({ sessionID: s1.id, id: 'msg_fail', text: 'boom' }));
+
+      // 4. metadata.openchamber.parentID inheritance & forkSession inheritance
+      await sdk.session.update({ sessionID: s1.id, metadata: { permissions: { mode: 'auto' }, custom: 1 } });
+      await sdk.experimental.session.instructions.entry.put({ sessionID: s1.id, key: 'k1', value: 'v1' });
+      const metaChild = await sdk.session.create({ title: 'MetaChild', metadata: { openchamber: { parentID: s1.id } } });
+      const metaStart = rpcCalls.filter((c) => c.method === 'thread/start').at(-1);
+      assert.equal(metaStart.params.approvalPolicy, 'never');
+
+      const forked = await sdk.session.fork({ sessionID: s1.id, before: 'm2' });
+      assert.equal(forked.id, 'thr_forked_1');
+      assert.equal(forked.metadata?.permissions?.mode, 'auto');
+      const forkCall = rpcCalls.filter((c) => c.method === 'thread/fork').at(-1);
+      assert.equal(forkCall.params.approvalPolicy, 'never');
+      assert.equal(forkCall.params.developerInstructions, 'v1');
+
+      // 5. Persistence of moveSession, stageRevert, syntheticHistory, userMetadata across restart
+      await sdk.session.move({ sessionID: s1.id, directory: tmpDir });
+      await sdk.session.revert.stage({ sessionID: s1.id, messageID: 'm2' });
+      await sdk.session.synthetic({ sessionID: s1.id, id: 'syn_p', text: 'syn text', resume: false });
+      await sdk.session.prompt({ sessionID: s1.id, id: 'm1', text: 'hi', metadata: { tag: 'u1' } });
+
+      const runtime2 = new CodexBridgeRuntime({ rpc: rpc2Compat(rpc, tmpDir), eventBus: new OpenCodeEventBus(), defaultDirectory: tmpDir });
+      const s1Reloaded = await runtime2.getSession(s1.id);
+      assert.equal(s1Reloaded.revert?.messageID, 'm2');
+      const msgsReloaded = await runtime2.getSessionMessages(s1.id, { order: 'asc' });
+      assert.ok(msgsReloaded.data.some((m) => m.id === 'syn_p'));
+      assert.equal(msgsReloaded.data.find((m) => m.id === 'm1')?.metadata?.tag, 'u1');
+
+      // 6. Runtime settings.json change re-syncs policies on already-loaded thread
+      const sClean = await sdk.session.create({ title: 'Clean' });
+      await sdk.session.prompt({ sessionID: sClean.id, text: 't1' });
+      fs.writeFileSync(settingsPath, JSON.stringify({ permissionDefaultMode: 'auto' }), 'utf8');
+      // Bump mtime explicitly in case filesystem granularity is coarse
+      const future = new Date(Date.now() + 5000);
+      fs.utimesSync(settingsPath, future, future);
+      await sdk.session.prompt({ sessionID: sClean.id, text: 't2' });
+      const resyncResume = rpcCalls.filter((c) => c.method === 'thread/resume' && c.params.threadId === sClean.id).at(-1);
+      assert.equal(resyncResume.params.approvalPolicy, 'never');
+      assert.equal(resyncResume.params.sandbox, 'danger-full-access');
+
+      // 7. deleteSession cleans up pending permissions/forms
+      transport.emitServerRequest(601, 'item/commandExecution/requestApproval', { threadId: metaChild.id, command: 'rm' });
+      await new Promise((r) => setTimeout(r, 15));
+      await sdk.session.remove({ sessionID: metaChild.id });
+      assert.equal((await sdk.permission.request.list()).data.length, 0);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
