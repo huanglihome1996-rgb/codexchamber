@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const OPENCODE_COMPAT_VERSION = '2.6.6';
+export const OPENCODE_COMPAT_VERSION = '2.6.7';
 export const CONVERSATION_REVERT_MARKER = 'openchamber:conversation-revert:v1';
 
 export const BUILTIN_COMMANDS = [

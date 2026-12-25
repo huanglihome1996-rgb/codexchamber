@@ -106,7 +106,7 @@ describe('bridge-server integration', () => {
     assert.equal(unauth.status, 401);
 
     const info = await fetch(`${base}/api/info`, { headers: authHeaders }).then((r) => r.json());
-    assert.equal(info.version, '2.6.6');
+    assert.equal(info.version, '2.6.7');
 
     const plugins = await fetch(`${base}/api/plugin`, { headers: authHeaders }).then((r) => r.json());
     assert.equal(plugins.data.length, 1);
