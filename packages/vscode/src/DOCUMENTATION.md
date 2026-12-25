@@ -148,7 +148,7 @@ unchanged; raw global session records remain available for cleanup.
   - Owner resolution maps a linked worktree onto its primary checkout through `git worktree list --porcelain`. Only git's "not a git repository" means no repository; any other git failure fails the read, so a worktree never silently gets the global prompts.
 
 - `bridge-git-process-runtime.ts`
-  - Git process execution and environment setup (`execGit`), including SSH agent socket resolution. Both bridge helpers and `gitService.ts` use this executor; the latter passes the Git binary selected by VS Code's Git extension.
+  - Git process execution and environment setup (`execGit`), including SSH agent socket resolution. Both bridge helpers and `gitService.ts` use this executor; the latter passes the Git binary selected by VS Code's Git extension. `spawnGit` starts a streaming Git child for the shared server modules that take a `StartGit`.
   - Reads both output streams as UTF-8, also when a character's bytes arrive in two reads, and gives commands EOF on stdin, after optional `input` bytes. A signal exit is a failure, never exit code zero. A run Git did not finish (timeout, cancel, spawn error, signal, shutdown) also returns `failed: true`, so a caller can tell it from Git's own exit 1. An aborted `signal` stops the command the way a timeout does. `local: true` skips the SSH agent lookup for reads that never reach a remote, such as the ignore checks. File ignore checks pass their deadline to this executor so timeout terminates the child tree rather than abandoning a live command behind `Promise.race`. Other Git commands have no new time limit.
   - Tracks outstanding commands through completion and timeout cleanup. Extension deactivation awaits `stopGitProcesses`, which terminates active work and rejects later launches. Operations delegated to VS Code's built-in Git API remain owned by that extension.
 
@@ -219,6 +219,7 @@ The webview build emits each worker as one self-contained file. VS Code webviews
   - Local `/api/fs/read` and `/api/fs/raw` proxy helpers and shared proxy utility helpers.
   - Both read routes return a single base64 payload and refuse files over 50 MiB with 413. The read stops at the limit plus one byte to detect growth after stat; the extra byte is never returned. `/api/fs/stat` reports the full file size.
   - `/api/fs/directory-stat` and `/api/fs/directory-stats` return 501 locally. Directory-availability probes remain unknown in VS Code rather than falling through to OpenCode.
+  - `/api/fs/find-by-name` answers locally with the server's Git file-name index (`workspace-file-names.ts`), so a short file link resolves as on the web. The session folder comes from `x-opencode-directory`, decoded as OpenCode reads it. It must be absolute and pass the same workspace-root check as a file read. Like the other local fs routes, it accepts only GET and HEAD and answers 405 otherwise. Git is the binary VS Code's Git extension found, else `git` on PATH, and runs through `spawnGit`, so extension shutdown stops it. A listing that fails answers 500, never an empty list, so the click shows "Couldn't open" instead of "not found". `live=true`, sent by a click, checks the matches on disk and lists again after a cached miss, as on the server.
   - Workspace-contained Markdown gallery images use these local filesystem
     routes without calling the server grant route. Grant requests for OpenCode
     temporary-directory images return an explicit unsupported response instead
@@ -253,12 +254,14 @@ The webview build emits each worker as one self-contained file. VS Code webviews
   - `settings.json` is read the same strict way: only a missing file is empty. While it exists but cannot be read or parsed (a lock held by another app on Windows, a torn file), reads show the copy saved in `globalState`, the start-up migration and preference seeding wait, and saves reject without writing either file. Reading it as empty let the start-up migration write the `globalState` copy over projects the desktop app had added since.
   - Saves, initial preference creation, `globalState` migration and blank-file recovery hold the server's `settings.json.lock`, re-read the files under that lock and publish through the server's atomic writer. Synchronous reads can show legacy preferences immediately and schedule repair without blocking the extension host. Bridge reads wait for that repair so the response can report files moved aside. Migration fills only keys still absent under the lock. Normal saves use the latest disk instance fields; confirmed blank instance files can be rebuilt from the cached instance fields.
   - Session cost amounts are checked before the write (`settings-session-cost.ts`, the rule the server applies in `settings-session-limits.ts`): a change that would leave the warning amount at or above the critical one, merged with the stored pair or the default for a side never saved, is dropped and the last valid pair stays. A write may carry only one side, so the check runs against what is stored, not against the request alone.
+  - A goal budget below 1 is dropped before the write, as the server does. The server still reads a file where an older extension stored one between 0 and 1.
   - Both files are written atomically (tmp file + rename). Write failures throw, so `persistSettings` rejects and the webview sees the save fail instead of a silent success.
   - The extension host is always the `vscode` surface kind: per-surface profile keys it changes land under `surfaces.vscode` in `preferences.json` and reads resolve `vscode` first, base otherwise (mirrors the server's header-driven behaviour).
 
 - `bridge-system-runtime.ts`
   - Cursor Enterprise quota shares `providers/cursor-summary.js` with the web server for individual dollar allowances when the older APIs expose no billing-cycle meter. Cookie handling, personal scope and cents conversion follow the quota module's "Cursor individual dollar allowance fallback" contract.
   - System/editor/provider/quota/notification/update-check message handlers.
+  - `api:openchamber:update-check` answers the webview's `/api/openchamber/update-check` in the shape the web server's route answers and the shared update store requires: `available` from the update service's `updateAvailable`, and the service's suggested poll interval when it is a finite number. Any other interval is left out, so the answer still counts and the webview's update polling waits its default hour. A service answer without `updateAvailable` is a failed check.
    - `openchamber.internal.openSession` and native notification actions share the host's open-session route. It opens an editor tab in session-tabs mode and otherwise reveals the sidebar chat. A reply target survives either route.
   - `api:notifications:show` hands the webview's notification to `openchamber.internal.showNotification` in `extension.ts`, which shows it through `sessionNotifications.ts` and answers `{ shown }`. Chromium never displays a `new Notification()` from a webview frame, so the extension host is the only place a VS Code notification can come from.
   - Includes session activity snapshot bridge handler used by webview parity routes (`/api/session-activity`, and `/api/sessions/status`, where busy phases become the host status seed the shared UI reads for unopened directories). A busy entry also carries how long its turn has been running, measured by the extension host, so a webview that attaches later counts the sidebar timer from the turn's start instead of from the moment it opened.
@@ -303,7 +306,7 @@ Links to other installed apps (`zed://`, `figma://`, `slack://`) have to keep wo
 - Plugin metadata and OpenCode version checks use `packages/web/server/lib/npm/npm-registry-config.js`, the same resolver as the web server. It reads inherited registry settings and the user's `.npmrc`, supports scoped registries, and sends credentials only in HTTP headers.
 
 - `sessionNotifications.ts`
-  - Shows OpenChamber notifications (finished turn, error, question, the Settings test) as `vscode.window.showInformationMessage`. The webview keeps deciding which events notify and their text from the shared notification settings.
+  - Shows OpenChamber notifications (finished turn, error, question, the Settings test) as `vscode.window.showInformationMessage`. The webview keeps deciding which events notify and their text from the shared notification settings. A turn the user stopped, or one paused for subagents or background media (`webview/subagentPause.ts`), raises no finished notification, as on the server. Goals and auto-review do not run in the extension, so an active goal does not silence it: nothing here would announce the goal's end.
   - With "Notify while app is focused" off (`requireHidden`), a notification is skipped only while VS Code is focused and an OpenChamber chat, the sidebar or a session tab, is on screen. A hidden or collapsed chat counts as out of view. Any visible chat is enough, whichever session it shows; `packages/ui/src/lib/surfaceAttention.ts` decides unread per chat instead, so a session finishing behind another visible chat is marked unread without a notification.
   - A session notification carries "Open Session", which reveals the sidebar and selects that session (`openSession` webview command). Every open webview asks for the same session event, so repeats of one session message within 10 seconds show once; a notification without a session, the Settings test, is never deduplicated.
   - Kept free of the `vscode` import so it is unit tested directly.
@@ -525,6 +528,7 @@ readiness answer; the payload carries `{ version, pid, urls, paths }` and no
 
 `opencodeCliSettings.ts` owns the extension host's CLI setting and policy
 lookup for both private and shared launches.
+Policy and configured CLI paths expand `~`, `~/` and `~\` on the extension host before the directory check. A missing policy target stops discovery even when another CLI is on `PATH`.
 `sharedOpenCodeService.ts` uses OpenCode's registration path and authentication.
 It checks the registered URL is loopback before making any request with the
 service password, and checks the responding PID matches the registration.
@@ -635,6 +639,8 @@ neither the process nor its config layer, so every row reports the switch as
 unavailable and a change is refused with `SWITCH_UNAVAILABLE`.
 
 ## OpenCode 2 config shapes
+
+The `api:config/video-model` bridge action accepts a provider/model pair or an explicit null. It shares validation and mutation with the web server. It writes the global config target through the atomic writer. The OpenChamber Tools section stays hidden in the extension.
 
 `opencodeConfig.ts` is the extension-host mirror of the web server's
 `packages/web/server/lib/opencode/*` entity modules. Both must write identical

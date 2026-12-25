@@ -15,6 +15,8 @@ import { FileTypeIcon } from '@/components/icons/FileTypeIcon';
 import { Icon } from '@/components/icon/Icon';
 import { useFileTreeUpload } from '@/components/views/files/useFileTreeUpload';
 import { AUTO_RELIST_MAX_ENTRIES, useFileTreeChanges, type FileTreeChangeBatch } from '@/components/views/files/useFileTreeChanges';
+import { rebaseMovedPath } from '@/lib/filePathMoves';
+import { useFilePathMoves } from '@/hooks/useFilePathMoves';
 import { useRuntimeAPIs } from '@/hooks/useRuntimeAPIs';
 import { getRuntimeKey } from '@/lib/runtime-switch';
 import { useEffectiveDirectory } from '@/hooks/useEffectiveDirectory';
@@ -29,7 +31,7 @@ import { useUIStore } from '@/stores/useUIStore';
 import { cn } from '@/lib/utils';
 import { normalizePath as normalizePathImpl } from '@/lib/pathNormalization';
 import { ScrollableOverlay } from '@/components/ui/ScrollableOverlay';
-import { ContextMenuItem, ContextMenuSeparator } from '@/components/ui/context-menu';
+import { ContextMenuGroup, ContextMenuItem, ContextMenuSeparator } from '@/components/ui/context-menu';
 import { toast } from '@/components/ui';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { GuestIcon } from '@/components/layout/GuestRailIcon';
@@ -237,6 +239,17 @@ const MobileFilesSurfaceForRoot: React.FC<MobileFilesSurfaceProps & { root: stri
     if (pendingFileFocusPath) useUIStore.getState().setPendingFileFocusPath(null);
   }, [pendingFileFocusPath, pendingFileNavigation, root, setSelectedPath]);
 
+  useFilePathMoves((from, to) => {
+    setRoute((current) => {
+      const path = current.type === 'file' ? rebaseMovedPath(current.path, from, to) : null;
+      return current.type === 'file' && path ? { ...current, path } : current;
+    });
+  });
+
+  const showReturnDirectory = () => {
+    setRoute((current) => (current.type === 'file' ? { type: 'browser', directory: current.returnDirectory } : current));
+  };
+
   const list = mobileFilesList({
     runtimeKey: getRuntimeKey(), route, query, entriesDirectory, directoryError, searchResultsFor, isSearching,
   });
@@ -253,7 +266,7 @@ const MobileFilesSurfaceForRoot: React.FC<MobileFilesSurfaceProps & { root: stri
             type="button"
             className={MOBILE_HEADER_BUTTON_CLASS}
             aria-label={t('header.actions.backAria')}
-            onClick={() => setRoute({ type: 'browser', directory: route.returnDirectory })}
+            onClick={showReturnDirectory}
             style={{ touchAction: 'manipulation' }}
           >
             <Icon name="arrow-left" className="size-5" />
@@ -265,7 +278,7 @@ const MobileFilesSurfaceForRoot: React.FC<MobileFilesSurfaceProps & { root: stri
         <div className="min-h-0 flex-1 overflow-hidden">
           <ErrorBoundary>
             <React.Suspense fallback={<MobileFilesState loading message={t('filesView.state.loading')} />}>
-              <LazyFilesEditor visible={visible} />
+              <LazyFilesEditor visible={visible} onFileDeleted={showReturnDirectory} />
             </React.Suspense>
           </ErrorBoundary>
         </div>
@@ -333,29 +346,31 @@ const MobileFilesSurfaceForRoot: React.FC<MobileFilesSurfaceProps & { root: stri
       </div>
 
       <ScrollableOverlay memoryKey={list.key} memoryReady={list.ready} outerClassName="min-h-0 flex-1" className="px-2 pb-3 pt-1" useScrollShadow disableHorizontal>
-        {directoryError ? (
-          <MobileFilesState message={directoryError} />
-        ) : query.trim() ? (
-          <MobileSearchResults root={root} results={visibleSearchResults} isSearching={list.searchLoading} actions={fileActions} onOpenFile={openFile} />
-        ) : (
-          <>
-            {entries.length === 0 && !isLoadingDirectory ? (
-              <div className="px-4 py-8 text-center typography-ui-label text-muted-foreground">{t('mobile.files.empty.directory')}</div>
-            ) : null}
-            {entries.map((entry) => (
-              <MobileFileRow
-                key={entry.path}
-                name={entry.name}
-                path={entry.path}
-                directory={entry.isDirectory}
-                meta={entry.isDirectory ? undefined : formatFileSize(entry.size)}
-                actions={fileActions}
-                onClick={() => entry.isDirectory ? openDirectory(entry.path) : openFile(entry.path)}
-              />
-            ))}
-          </>
-        )}
-      </ScrollableOverlay>
+        <ContextMenuGroup>
+          {directoryError ? (
+            <MobileFilesState message={directoryError} />
+          ) : query.trim() ? (
+            <MobileSearchResults root={root} results={visibleSearchResults} isSearching={list.searchLoading} actions={fileActions} onOpenFile={openFile} />
+          ) : (
+            <>
+              {entries.length === 0 && !isLoadingDirectory ? (
+                <div className="px-4 py-8 text-center typography-ui-label text-muted-foreground">{t('mobile.files.empty.directory')}</div>
+              ) : null}
+              {entries.map((entry) => (
+                <MobileFileRow
+                  key={entry.path}
+                  name={entry.name}
+                  path={entry.path}
+                  directory={entry.isDirectory}
+                  meta={entry.isDirectory ? undefined : formatFileSize(entry.size)}
+                  actions={fileActions}
+                  onClick={() => entry.isDirectory ? openDirectory(entry.path) : openFile(entry.path)}
+                />
+              ))}
+            </>
+          )}
+        </ContextMenuGroup>
+        </ScrollableOverlay>
     </div>
   );
 };

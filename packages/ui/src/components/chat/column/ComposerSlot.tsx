@@ -18,6 +18,7 @@ import { ConversationContext } from '@/components/dictation/ConversationContext'
 import { BackgroundConversation, VoiceDestination } from './BackgroundConversation';
 import { PermissionDock } from '../PermissionDock';
 import { FormDock } from '../FormDock';
+import { composerRadius } from '../composer/input/useComposerPreferences';
 import { MessageSelectionBar } from '../messageSelection/MessageSelectionBar';
 import { useChatColumnActions } from '../chatColumnSession';
 import { ReadOnlyPromptBanner } from './ReadOnlyPromptBanner';
@@ -26,7 +27,7 @@ import { FolderGoneMoveButton } from '../SessionFolderMissingRow';
 import { useFolderGone } from '@/lib/locations/folderPresence';
 import { nodeIdOfLocation } from '@/lib/locations/location';
 import { useNodeMark } from '@/lib/locations/nodes-store';
-import { usePromptSession } from './useColumnPromptReadOnly';
+import { usePromptSession, useSessionAwaitsDelete } from './useColumnPromptReadOnly';
 import { DictationStatusControls } from '@/components/dictation/DictationStatusControls';
 import { buttonVariants } from '@/components/ui/button-variants';
 import { PauseClock } from '@/components/ui/pause-clock';
@@ -75,9 +76,10 @@ const ReadOnlyComposer: React.FC<{
     directory: string | undefined;
     permissionCount: number;
     spaceArchiveName: string | null;
+    hideReturnToParent: boolean;
     sessionStatusType: string;
     recordingSlot: string;
-}> = ({ sessionId, directory, permissionCount, spaceArchiveName, sessionStatusType, recordingSlot }) => {
+}> = ({ sessionId, directory, permissionCount, spaceArchiveName, hideReturnToParent, sessionStatusType, recordingSlot }) => {
     const { t } = useI18n();
     const recording = useSlotComposerRecording(recordingSlot);
     const session = usePromptSession(sessionId, directory);
@@ -89,7 +91,8 @@ const ReadOnlyComposer: React.FC<{
     const outsideFolder = ownDirectory && !selectedNestedFolder && (folderGone || !isSessionDirectoryAdmitted(ownDirectory, projects, worktrees)) ? ownDirectory : null;
     const folderMissing = useProjectFolderMissing(outsideFolder && !folderGone && !nodeIdOfLocation(outsideFolder) ? outsideFolder : undefined) || folderGone;
     const goneMachine = useNodeMark(nodeIdOfLocation(outsideFolder))?.name || t('sessions.sidebar.group.machine');
-    const sessionText = outsideFolder
+    const awaitsDelete = useSessionAwaitsDelete(sessionId);
+    const sessionText = awaitsDelete ? t('sessions.sidebar.session.delete.success') : outsideFolder
         ? (folderMissing && nodeIdOfLocation(outsideFolder)
             ? t('chat.container.readOnlyFolderMissingBannerOnMachine', { name: formatDirectoryName(outsideFolder), machine: goneMachine })
             : t(folderMissing ? 'chat.container.readOnlyFolderMissingBanner' : 'chat.container.readOnlyFolderOutsideBanner', { name: formatDirectoryName(outsideFolder) }))
@@ -119,7 +122,7 @@ const ReadOnlyComposer: React.FC<{
                 action={spaceArchiveName === null && outsideFolder && folderMissing
                     ? <FolderGoneMoveButton sessionId={sessionId} directory={outsideFolder} busy={sessionStatusType !== 'idle'} />
                     : null}
-                topRows={<ReadOnlySessionRows sessionId={sessionId} directory={directory} folderInBanner={outsideFolder !== null} />}
+                topRows={<ReadOnlySessionRows sessionId={sessionId} directory={directory} folderInBanner={outsideFolder !== null} archivedSpace={spaceArchiveName !== null} hideReturnToParent={hideReturnToParent} />}
                 leading={recording ? (
                     <DictationStatusControls
                         view={recording.view}
@@ -152,6 +155,7 @@ export const ComposerSlot: React.FC<{
     isMobile: boolean;
     permissionCount: number;
     spaceArchiveName: string | null;
+    hideReturnToParent: boolean;
     sessionStatusType: string;
     active: boolean;
     onScreen: boolean;
@@ -176,6 +180,7 @@ export const ComposerSlot: React.FC<{
     isMobile,
     permissionCount,
     spaceArchiveName,
+    hideReturnToParent,
     sessionStatusType,
     active,
     onScreen,
@@ -201,7 +206,7 @@ export const ComposerSlot: React.FC<{
                     : 'relative',
                 isDesktopExpandedInput
                     ? 'flex-1 min-h-0'
-                    : draftLayoutVisible && !useCompactDraftLayout && 'flex-1 items-center justify-center pb-[6vh]'
+                    : draftLayoutVisible && !useCompactDraftLayout && 'flex-1 flex-col overflow-y-auto'
             )}
         >
             {showRiders && (
@@ -229,7 +234,7 @@ export const ComposerSlot: React.FC<{
                             sessionId={currentSessionId}
                             directory={directory ?? null}
                             isMobile={isMobile}
-                            radius={isMobile ? '1.25rem' : 'var(--radius-xl)'}
+                            radius={composerRadius(isMobile)}
                         />
                     </ComposerRecordingSlotContext.Provider>
                 </div>
@@ -239,6 +244,7 @@ export const ComposerSlot: React.FC<{
                     directory={directory}
                     permissionCount={permissionCount}
                     spaceArchiveName={spaceArchiveName}
+                    hideReturnToParent={hideReturnToParent}
                     sessionStatusType={sessionStatusType}
                     recordingSlot={recordingSlot}
                 />

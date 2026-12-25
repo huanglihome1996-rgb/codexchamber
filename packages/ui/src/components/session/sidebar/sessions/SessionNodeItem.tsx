@@ -55,6 +55,7 @@ import { useSessionRowWork } from './useSessionRowWork';
 import { useLiveSessionNode } from './useLiveSessionNode';
 import { useShowsOpenHiddenSession } from './useShowsOpenHiddenSession';
 import { useRowPlaceMark } from './rowPlace';
+import { nodeIdOfLocation } from '@/lib/locations/location';
 
 export type { SessionNodeItemProps } from './sessionNodeItemProps';
 
@@ -149,6 +150,7 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
   const {
     isZombie,
     turnActivity,
+    activitySessionId,
     isStreaming,
     isFailed,
     isAiRenaming,
@@ -245,7 +247,7 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
     openBlockingRequestTarget(target, handleSessionSelect);
   };
   const isHighlighted = isActive || showsOpenHiddenSession;
-  const placeMark = useRowPlaceMark(branchPlace, machineName);
+  const placeMark = useRowPlaceMark(branchPlace, machineName, sessionDirectory);
   const sessionRecapEnabled = useUIStore((state) => state.sessionRecapEnabled);
 
   const sessionTimestamp = getSessionActivityTime(session) || Date.now();
@@ -272,8 +274,7 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
         timelineProject={timelineProject}
         tooltipProjectLabel={tooltipProjectLabel}
         tooltipBranchLabel={tooltipBranchLabel}
-        branchPlace={branchPlace}
-        machineName={machineName}
+        placeMark={placeMark}
         leadingMarks={<>{slotMark ?? <span aria-hidden className="size-3.5 flex-shrink-0" />}{marksAfterSlot}</>}
         leadFace={leadFace}
         primaryRef={primaryRef}
@@ -359,7 +360,7 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
         {archivedBucket ? null : <FolderGoneMark directory={session.directory} />}
       </>}
       timeSlot={showActivityDuration && !waitingOnUser
-        ? <SessionActivityDuration sessionId={session.id} running={isStreaming} className="typography-micro" />
+        ? <SessionActivityDuration sessionId={activitySessionId} running={isStreaming} className="typography-micro" />
         : null}
       directoryIndicator={!archivedBucket && sessionDirectory && renderContext !== 'project' ? <DirectoryActionIndicator directory={sessionDirectory} /> : null}
       prBadge={timelinePrBadge}
@@ -452,9 +453,11 @@ function SessionNodeItemComponent(props: SessionNodeItemProps): React.ReactNode 
                     updatedLabel={sessionUpdatedLabel}
                     compactUpdatedLabel={sessionCompactUpdatedLabel}
                     projectLabel={tooltipProjectLabel}
+                    project={timelineProject}
                     branchLabel={tooltipBranchLabel}
                     branchPlace={branchPlace}
                     machineName={machineName}
+                    machineId={nodeIdOfLocation(sessionDirectory)}
                     branchPrIconColor={branchPrIconColor}
                     refLines={refLines}
                     trackerDirectory={trackerDirectory}

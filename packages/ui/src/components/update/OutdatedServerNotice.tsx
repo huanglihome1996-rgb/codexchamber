@@ -2,8 +2,10 @@ import React from 'react';
 import { Button } from '@/components/ui/button';
 import { Icon } from '@/components/icon/Icon';
 import { UpdateDialog } from '@/components/ui/UpdateDialog';
+import { ContainerUpdateNotice } from '@/components/update/ContainerUpdateNotice';
 import type { UpdateInfo } from '@/lib/desktop';
 import { useI18n } from '@/lib/i18n';
+import { getUpdateCheckErrorMessage } from '@/lib/updateCheckError';
 import { checkConnectedServerForUpdates } from '@/stores/useUpdateStore';
 
 type UpdateOffer =
@@ -24,7 +26,7 @@ export function OutdatedServerNotice({ version }: { version: string }) {
         ? { kind: 'available', info }
         : { kind: 'manual', info, error: null });
     } catch (error) {
-      setOffer({ kind: 'manual', info: null, error: error instanceof Error ? error.message : null });
+      setOffer({ kind: 'manual', info: null, error: error instanceof Error ? getUpdateCheckErrorMessage(error) : null });
     }
   };
 
@@ -59,6 +61,8 @@ export function OutdatedServerNotice({ version }: { version: string }) {
             <p className="typography-meta text-muted-foreground">
               {t('updateDialog.desktopHostInstall', { version: manual.info.version || '' })}
             </p>
+          ) : manual.info?.installBlocked === 'container' ? (
+            <ContainerUpdateNotice info={manual.info} version={manual.info.version || ''} />
           ) : (
             <>
               <p className="typography-meta text-muted-foreground">{t('onboarding.desktopRecovery.remoteIncompatible.manualUpdate')}</p>

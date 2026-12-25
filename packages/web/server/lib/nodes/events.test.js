@@ -204,6 +204,28 @@ describe('createNodeEventSources', () => {
     await expectReconnectAfter(2_000);
   });
 
+  it('forwards only wait lists owned by the machine, including the last removal', async () => {
+    const { events, streams, ui, sessions } = start();
+    await events.follow();
+    await ui.next((event) => event.type === 'openchamber:node-queue-stream');
+    sessions.index.observeHostId('ses_local');
+    const type = 'openchamber:extension-waits.updated';
+    const wait = { waitId: 'wait_12345678', sessionID: 'ses_remote', directory: '/home/me/repo', source: 'timer', extension: 'OpenChamber', title: 'Timer', label: null, args: { minutes: 5 }, startedAt: 1, status: 'waiting' };
+    const update = (revision, sessionID, waits) => send(streams.control, { type, properties: { revision, sessionID, waits } });
+    update(1, 'ses_local', []);
+    update(2, 'ses_remote', [{ ...wait, sessionID: 'ses_local' }]);
+    update(3, 'ses_remote', [{ ...wait, directory: KEY }]);
+    update(4, 'ses_remote', [wait]);
+    update(5, 'ses_remote', []);
+    send(streams.control, { type: 'openchamber:guests-changed', properties: {} });
+    await ui.next((event) => event.type === 'openchamber:node-guests-changed');
+    expect(ui.seen.filter((event) => event.type === type)).toEqual([]);
+    expect(ui.seen.filter((event) => event.type === 'openchamber:node-extension-waits.updated').map((event) => event.properties)).toEqual([
+      { nodeId: NODE, revision: 4, sessionID: 'ses_remote', waits: [{ ...wait, directory: KEY }] },
+      { nodeId: NODE, revision: 5, sessionID: 'ses_remote', waits: [] },
+    ]);
+  });
+
   it('passes the accepted control events with keyed directories and takes the machine\'s status', async () => {
     const { events, streams, ui, statuses, control } = start();
     await events.follow();
@@ -312,6 +334,30 @@ describe('createNodeEventSources', () => {
     send(streams.control, { type: 'openchamber:project-context-changed', properties: { projectId: 'sentinel' } });
     await ui.next((event) => event.properties.projectId === 'sentinel');
     expect(ui.seen.filter((event) => event.type.startsWith('openchamber:lead-'))).toEqual([{ type, properties: { sessionId: 'ses_lead' } }]);
+    expect(injected.seen.some((event) => event.payload.type === type)).toBe(false);
+    expect(sessions.index.claimedBy('ses_unknown')).toBeNull();
+  });
+
+  it('passes on a failed safety check only for a session the machine holds, with a bounded error', async () => {
+    const { events, streams, ui, sessions, injected } = start();
+    await events.follow();
+    await ui.next((event) => event.type === 'openchamber:node-queue-stream');
+    sessions.index.observeHostRecords([{ id: 'ses_hub' }]);
+    sessions.index.acceptList(`node:${NODE}`, [{ id: 'ses_held', location: { directory: '/home/me/repo' } }], { complete: true });
+    sessions.index.acceptList('node:111111111111', [{ id: 'ses_other', location: { directory: '/home/other/repo' } }], { complete: true });
+    const type = 'openchamber:routing.safety-skipped';
+    const skipped = (properties) => send(streams.control, { type, properties });
+    for (const sessionId of ['ses_hub', 'ses_other', 'ses_unknown', '', 42]) skipped({ sessionId, directory: null, error: 'Jev responded 500' });
+    for (const broken of [undefined, null, 42, { text: 'no' }]) skipped({ sessionId: 'ses_held', directory: null, error: broken });
+    send(streams.control, { type });
+    skipped({ sessionId: 'ses_held', directory: '/home/me/repo', error: 'Jev responded 500', nodeId: '111111111111' });
+    skipped({ sessionId: 'ses_held', directory: null, error: 'x'.repeat(10_000) });
+    send(streams.control, { type: 'openchamber:guests-changed' });
+    await ui.next((event) => event.type === 'openchamber:node-guests-changed');
+    expect(ui.seen.filter((event) => event.type === type)).toEqual([
+      { type, properties: { sessionId: 'ses_held', error: 'Jev responded 500' } },
+      { type, properties: { sessionId: 'ses_held', error: 'x'.repeat(300) } },
+    ]);
     expect(injected.seen.some((event) => event.payload.type === type)).toBe(false);
     expect(sessions.index.claimedBy('ses_unknown')).toBeNull();
   });

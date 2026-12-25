@@ -67,8 +67,8 @@ import {
 import { ascendingId } from "./ids"
 import { matchSkillMentions, type SkillAttachmentRef, type SkillMentions } from "./skill-mentions"
 import { runningShellFromWire, shellCancellationNote, type RunningShell, type ShellToStop } from "./background-shell"
-import { runningImageJobFromWire, type RunningImageJob } from "./background-image"
-import { writeTempFiles, type TempFileResult, type TempFileSource } from "./temp-files"
+import { runningMediaJobs, type RunningMediaJob } from "./background-image"
+import { uploadTempFiles, type TempFileResult, type TempFileSource, type TempFileOptions } from "./temp-files"
 import { subagentCancellationNote } from "./subagent-run"
 import { toJsonRecord } from "./json"
 import { projectProviderCatalog, type ProviderCatalog } from "./provider-catalog"
@@ -723,10 +723,10 @@ class OpencodeService {
     await call("file.watch", () => this.clientFor(directory).experimental.file.watch({ path: relativePath }))
   }
 
-  async listImageModels(): Promise<Array<{ value: string; name: string; providerID: string }>> {
-    const client = this.clientFor(this.currentDirectory)
+  async listMediaModels(type: "image" | "video"): Promise<Array<{ value: string; name: string; providerID: string }>> {
+    const client = this.clientFor(type === "video" ? null : this.currentDirectory)
     await requireModelCatalogLocations([client], captureRuntimeInstance())
-    const models = await call("model.list", () => client.model.list({ types: ["image"] }).then((r) => r.data))
+    const models = await call("model.list", () => client.model.list({ types: [type] }).then((r) => r.data))
     return models.map((model) => ({ value: `${model.providerID}/${model.id}`, name: model.name, providerID: model.providerID }))
   }
 
@@ -1569,14 +1569,13 @@ class OpencodeService {
   }
 
 
-  async listRunningImageJobs(): Promise<RunningImageJob[] | null> {
-    try {
-      const jobs = await call("job.list", () => this.client.experimental.job.list({ kind: "image", status: "running" }))
-      return jobs.flatMap((job) => runningImageJobFromWire(job) ?? [])
-    } catch (error) {
-      if (isOpencodeNotFound(error)) return null
-      throw error
-    }
+  cancelBackgroundJob(id: string, directory?: string): Promise<void> {
+    return call("job.cancel", () => this.clientFor(directory).experimental.job.cancel({ id }))
+  }
+
+  listRunningMediaJobs(): Promise<RunningMediaJob[] | null> {
+    return call("job.list", () => this.client.experimental.job.list({ status: "running" }))
+      .then(runningMediaJobs, error => isOpencodeNotFound(error) ? null : Promise.reject(error))
   }
 
   async listRunningShells(directory: string): Promise<{ directory: string; shells: RunningShell[] }> {
@@ -1868,17 +1867,16 @@ class OpencodeService {
   async writeOpenCodeTempFiles(
     directory: string | null | undefined,
     files: readonly TempFileSource[],
-    options?: { isCurrentRuntime?: () => boolean },
+    options?: TempFileOptions,
   ): Promise<TempFileResult[]> {
-    const assertCurrent = () => {
-      if (options?.isCurrentRuntime && !options.isCurrentRuntime()) throw new Error("The file was not saved because the runtime changed.")
-    }
-    assertCurrent()
-    const client = this.clientFor(directory)
-    const info = await call("server.info", () => client.server.info())
-    return writeTempFiles(info.paths.tmp, files, assertCurrent, async (path, payload) => (
-      (await call("file.write", () => client.experimental.file.write({ path, payload }))).data.path
-    ))
+    const scope = directory === null ? null : this.resolveDirectory(directory)
+    const client = this.clientFor(scope)
+    return uploadTempFiles(files, options, {
+      directory: scope, root: toOpencodeClientRoot(this.baseUrl),
+      tempDirectory: async () => (await call("server.info", () => client.server.info({ signal: options?.signal }))).paths.tmp,
+      writeBytes: async (path, payload) => (await call("file.write", () => client.experimental.file.write({ path, payload }, { signal: options?.signal }))).data.path,
+      uploadError: (status) => new OpencodeApiError("file.write", "Upload failed", { status }),
+    })
   }
 
 

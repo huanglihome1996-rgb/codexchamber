@@ -9,7 +9,13 @@ which primitive to reach for.
 On desktop, a saved window keeps its usual switch action. Its row can also
 reconnect through the account: the account grant replaces the saved window
 credential and switches the current window to the machine. Retrying the hub
-connection renews a separate credential.
+connection renews a separate credential. An address connection's edit dialog
+can remove that connection alone; other connections to the same machine keep
+their settings and credentials. Removing the last one also removes the hub's
+link to the machine, so the confirmation says so. Another window may change the
+saved list while the question is open, so the list is read again on
+confirmation: if this connection has become the last one, the question is asked
+again with that warning, and what opens at start comes from the same saved list.
 
 ### A window on another computer's server
 
@@ -864,6 +870,8 @@ Invariants:
   shows the error with Retry in the open block and never reads as "Not
   connected" in the card header. Such an answer names no accounts, so the last
   known ones stay listed for display; `connected` is false until a read succeeds.
+  Opening the block re-reads such a status once; while it stays open only Retry
+  reads again.
   After an activation the server has already saved the selection, so `setStatus`
   takes the activated account id and moves the `current` mark to it.
 - The github.com device flow (`openchamber/GitHubComAccountSection.tsx`) shows
@@ -1285,6 +1293,7 @@ that deletes the tunnels the page never read.
 - The reset dialog stays mounted when its trigger disappears after reset so it can finish closing.
 - Binary selection owns OpenCode restart because other configuration is watched live. Process environment changes reach OpenCode on restart and Git, terminals and project actions on their next run.
 - Project environment never reaches shared managed OpenCode because it serves every project. A changed environment command runs immediately to expose its result.
+- Saved secrets (General and a project's Environment) list names only and add, replace or remove them with masked fields that need a value that isn't blank, as on the agent's card. The server's `canSaveSecrets` decides whether the value fields show: over plain HTTP from another computer a note takes their place and removal still works, because the server refuses a value there and the window cannot tell a proxy in front of it from a direct connection. That answer holds for one connection: `environmentApi.ts` captures the runtime URL resolver and relay tunnel with it (`secretRoute`), a PUT that carries a value passes it to `runtimeFetch` as `isCurrentVisit` so the value is never sent on a newer connection, and refuses redirects, so a proxy cannot send it on to another address, and both sections ask again on `subscribeRuntimeEndpointChanged` while the list closes any open value field at once. Until the server answers, neither the fields nor the note show, so nothing swaps under the cursor. The editor checks names and values against the server's limits in `variables.ts` (a secret follows the agent's card) and shows the server's reason when a save is refused. Add sends `onlyNewSecrets`, so a name that is already saved, also one saved since the list loaded, keeps its value: a toast points to Replace value and the list reads again, so the row is there to replace. A project's section is keyed by project, so a save or command run that answers after switching projects lands in an unmounted instance instead of the next project's list. Within a section, `useAnswerOrder` (`hooks/DOCUMENTATION.md`) drops an answer that may be older than what the list shows and reads again right after a save whose own answer it dropped, so the list never goes back to an older state, a request that never answers hides no later save, and every save and command run goes out when the user makes it; an answer from an earlier connection never shows, the save status returns to idle only when none of the section's saves is in flight, a read that fails while the list on screen came over the current connection keeps that list and its drafts and shows the load error as a toast, and nothing is read or run after the section closes; a re-read replaces the command field unless the user has edited it, so an empty field never offers a Save that would clear the saved command. The editor drops what was typed for Add and Replace whenever the window's endpoint changes, so a name or value typed for one server is never saved on another. It offers no Replace for a saved name Settings could not save itself (a secret name over 64 characters from before the card's rules); Remove stays. Until the first read answers, the list area keeps one row's height and shows nothing, so neither "No saved secrets yet." nor a jump appears before the list. A server that answers without `canSaveSecrets` is an OpenChamber from before this check: the value fields stay closed and a note asks to update it, instead of the plain-HTTP note.
 - Passkeys are web-only because the other shells do not display the login screen. Capacitor uses native notification permission, suppresses focused notifications and uses generic notification text.
 - The Notifications page offers two classified events beside Agent completion. Their controls and templates are absent in VS Code, which has no server classifier. The classifier setup note tells which provider reads a turn, and the organization policy can disable both events.
 - Classification, goal automation and per-session warming require an OpenChamber server. VS Code offers OpenCode's global warming and renders existing goal state.
@@ -1307,7 +1316,7 @@ that deletes the tunnels the page never read.
 - Usage panels show only their provider's error, so Console budgets survive a failed Go usage read. Balance-only windows omit percentage bars and used captions because they report no usage share.
 - Usage reset times follow one preference: absolute clock times by default, or the time left before the reset when the user picks it under Settings → Usage. The countdown stays on the shared minute ticker and falls back to the clock time once the reset passes.
 - Settings names the Go credential next to its meters and the Console workspace next to its budgets. The two reads can use different accounts when the Go reader falls back to a key.
-- About separates app, connected-server and OpenCode updates. A latest-version toast waits for every relevant check; failed checks keep prior status, and authoritative running versions replace temporary installed-but-not-running state.
+- About separates app, connected-server and OpenCode updates. A latest-version toast waits for every relevant check and never follows a failed one. Only the newest connected-server check's answer is kept, so an older one that answers last cannot replace it. Failed checks keep prior status, and authoritative running versions replace temporary installed-but-not-running state.
 - About offers upgrade commands only for package-manager installations. Update notes cover the offered release range; a stable release offered to Canary has only that release's notes.
 
 ### Extensions, plugins and catalogs

@@ -3,6 +3,7 @@ import { z } from 'zod';
 
 import { normalizePath } from '@/lib/pathNormalization';
 import { getRuntimeKey } from '@/lib/runtime-switch';
+import { machineIcon } from './machine-icons';
 import { hiddenSidebarSectionsSchema, sidebarSectionsSchema } from '@/lib/sidebarSections';
 import { locationOf, nodeIdOfLocation } from './location';
 import { createMachineProjectResolver, createMachineWorktreeIndex, machineRootsByNode } from './machineProjectResolver';
@@ -28,6 +29,7 @@ const nodeProjectSchema = z.object({
 });
 
 const nodeMarkSchema = z.object({
+  icon: machineIcon.optional().catch(undefined),
   id: z.string().regex(/^[0-9a-f]{12}$/),
   name: z.string().default(''),
   serverId: z.string().nullable().default(null),
@@ -43,6 +45,7 @@ const nodeMarkSchema = z.object({
   hubProjectsUnread: z.union([z.literal(true), z.array(z.string())]).optional(),
   hubName: z.string().optional(),
   sidebar: z.object({ sections: sidebarSectionsSchema, hiddenSections: hiddenSidebarSectionsSchema }).optional().catch(undefined),
+  chatsRoots: z.array(z.string()).catch([]),
   clipped: z.boolean().optional(),
 });
 
@@ -64,7 +67,12 @@ const parseNodeMark = (value: unknown, fromCache = false): NodeMark | null => {
     const worktreeDetails = project.data.worktreeDetails?.filter((entry) => nodeIdOfLocation(entry.directory) === parsed.data.id && entry.directory !== project.data.directory);
     return [{ ...project.data, worktreeDetails, worktrees: owned(project.data.worktrees), chosenWorktrees: fromCache ? owned(project.data.chosenWorktrees) : [] }];
   });
-  return { ...parsed.data, projects };
+  const chatsRoots = [...new Set(parsed.data.chatsRoots.flatMap((root) => {
+    const key = root.length <= 1024 ? normalizePath(root) : null;
+    const rest = key?.slice(`/nodes/${parsed.data.id}`.length);
+    return key && nodeIdOfLocation(key) === parsed.data.id && rest && rest !== '/' && !/^\/[A-Za-z]:\/?$/.test(rest) ? [key] : [];
+  }))].slice(0, 8);
+  return { ...parsed.data, projects, chatsRoots };
 };
 
 export const parseNodeMarks = (value: unknown): NodeMark[] | null => {
@@ -151,8 +159,10 @@ const acceptedMark = (mark: NodeMark, previous?: NodeMark): NodeMark => {
   });
   return withNotedWorktrees({
     ...mark,
+    icon: mark.icon ?? (mark.serverId === previous.serverId ? previous.icon : undefined),
     projects: projects.every((project, index) => project === listed[index]) ? listed : projects,
     sidebar: mark.projectsKnown === false ? previous.sidebar : mark.sidebar,
+    chatsRoots: mark.projectsKnown === false ? previous.chatsRoots : mark.chatsRoots,
   });
 };
 
@@ -184,13 +194,13 @@ export const useNodesStore = create<NodesState>((set) => ({
 useNodesStore.subscribe((state, previous) => {
   if (!state.loaded || state.nodes === previous.nodes) return;
   const marks = [...state.nodes.values()];
-  if (previous.loaded && previous.nodes.size === marks.length && marks.every(({ id, name, hubName, serverId, projects, sidebar }) => {
+  if (previous.loaded && previous.nodes.size === marks.length && marks.every(({ id, name, hubName, serverId, projects, sidebar, icon, chatsRoots }) => {
     const old = previous.nodes.get(id);
-    return old && old.projects === projects && old.name === name && old.hubName === hubName && old.serverId === serverId && old.sidebar === sidebar;
+    return old && old.icon === icon && old.projects === projects && old.name === name && old.hubName === hubName && old.serverId === serverId && old.sidebar === sidebar && old.chatsRoots === chatsRoots;
   })) return;
   try {
-    localStorage.setItem(cacheKey(getRuntimeKey()), JSON.stringify(marks.map(({ id, name, hubName, serverId, projects, sidebar }) => ({
-      id, name, hubName, serverId, projects, sidebar, reach: 'checking', state: 'unknown',
+    localStorage.setItem(cacheKey(getRuntimeKey()), JSON.stringify(marks.map(({ id, name, hubName, serverId, projects, sidebar, icon, chatsRoots }) => ({
+      id, name, hubName, serverId, projects, sidebar, icon, chatsRoots, reach: 'checking', state: 'unknown',
     }))));
   } catch { return; }
 });
@@ -217,6 +227,14 @@ export const applyNodeMarks = (marks: readonly NodeMark[] | null): void => {
   if (marks === null || (state.loaded && sameNodeMarks(state.nodes, marks)
     && marks.every((mark) => JSON.stringify(state.reportedCheckouts.get(mark.id)) === JSON.stringify(reportedPaths(mark))))) return;
   state.applyMarks(marks);
+};
+
+export const noteMachineIcon = (id: string, serverId: string, icon: z.infer<typeof machineIcon>) => {
+  const { nodes } = useNodesStore.getState();
+  const mark = nodes.get(id);
+  if (mark?.serverId === serverId && mark.icon !== icon) {
+    useNodesStore.setState({ nodes: new Map(nodes).set(id, { ...mark, icon }) });
+  }
 };
 
 export const applyMachineHeadMark = (mark: NodeMark) => {

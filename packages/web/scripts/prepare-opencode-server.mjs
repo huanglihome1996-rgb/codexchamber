@@ -3,6 +3,9 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pacoteGitFallbackPlugin } from './pacote-git-fallback-plugin.mjs';
+import { retryKindPlugin } from './retry-kind-plugin.mjs';
+import { wildcardMatchPlugin } from './wildcard-match-plugin.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const webRoot = path.resolve(__dirname, '..');
@@ -107,6 +110,12 @@ const chatCardsPlugin = (rewritten) => ({
   },
 });
 
+const withSubagentInstances = (code) => {
+  const anchor = 'subagentJoinEnabled: subagentJoinEnabledFor2(store, instances),';
+  if (code.split(anchor).length !== 2) throw new Error('Cannot locate OpenCode subagent report dependencies');
+  return code.replace(anchor, `instances, ${anchor}`);
+};
+
 const worktreeReleasePlugin = (rewritten) => ({
   name: 'opencode-windows-worktrees',
   setup(build) {
@@ -146,7 +155,7 @@ import { Service as OCPty } from "./pty.js";\n${code}`
         }
         rewritten.add(active ? 'active' : 'idle');
         const patched = active
-          ? code.replace(moved, `Moved: (result) => ${release}.pipe(Effect.andThen(() => drain(sessionID, result.at))),`)
+          ? withSubagentInstances(code).replace(moved, `Moved: (result) => ${release}.pipe(Effect.andThen(() => drain(sessionID, result.at))),`)
           : code.replace(serialize, `const movedDirectly = ${serialize}`)
             .replace(committed, committed.replace('return;', 'return true;'))
             .replace(poke, `${poke}\n      if (movedDirectly) yield* ${release};`);
@@ -205,13 +214,28 @@ const quietSubagentReportPlugin = (rewritten) => ({
   name: 'opencode-quiet-subagent-report',
   setup(build) {
     build.onResolve({ filter: /^openchamber:quiet-subagent-report$/ }, () => ({ path: path.join(webRoot, 'opencode-server', 'quiet-subagent-report.mjs') }));
-    build.onLoad({ filter: /[/\\]@opencode[/\\]core[/\\]dist[/\\]chunks[/\\][^/\\]+\.js$/ }, async (args) => {
+    build.onResolve({ filter: /^openchamber:subagent-context$/ }, () => ({ path: path.join(webRoot, 'opencode-server', 'subagent-context.mjs') }));
+    build.onLoad({ filter: /[/\\]@opencode[/\\]core[/\\]dist[/\\](chunks[/\\][^/\\]+|session[/\\]execution[/\\]restart)\.js$/ }, async (args) => {
       const code = await Bun.file(args.path).text();
+      const replace = (from, to, imports = '') => {
+        if (code.split(from).length !== 2) throw new Error(`Cannot locate OpenCode subagent context: ${from}`);
+        rewritten.add(args.path);
+        return { loader: 'js', contents: imports + code.replace(from, to) };
+      };
+      if (code.includes('const deliverSubagentSafe = ')) {
+        return replace('notificationID\n      }, { join });', 'notificationID\n      }, { join, store, instances });');
+      }
+      if (code.includes('// src/session/subagent-completion.ts')) {
+        return replace('const formatted = formatBody2(body, recovery.childSessionID, outstanding);',
+          'const formatted = yield* __ocBody(Effect, __ocModel, options, recovery.childSessionID, formatBody2(body, recovery.childSessionID, outstanding));',
+          'import { Model as __ocModel } from "@opencode/core/model";\nimport { subagentBody as __ocBody } from "openchamber:subagent-context";\n');
+      }
       const start = code.indexOf('const deliverReport = Effect.fnUntraced(');
       if (start === -1) return undefined;
       const end = code.indexOf('const settleHeldReport = ', start);
       let body = code.slice(start, end);
       for (const [original, next] of [
+        ['deps.jobs, report, { join }', 'deps.jobs, report, { join, store: deps.store, instances: deps.instances }'],
         ['const delivered = yield* ', `const quiet = __ocTakeQuietReport({ report, join, parent: yield* deps.store.get(parentID) });
       const delivered = yield* `],
         ['wake: true', 'wake: !quiet'],
@@ -481,27 +505,6 @@ const clientTlsHttp1Plugin = (rewritten) => ({
   },
 });
 
-// external: #7966 OpenCode's patches/pacote@21.5.1.patch does not reach npm installs of @opencode/core
-const PACOTE_GIT_FALLBACK = 'if (er.constructor.name.match(/^Http/)) {';
-
-const pacoteGitFallbackPlugin = (rewritten) => ({
-  name: 'opencode-pacote-git-fallback',
-  setup(build) {
-    build.onLoad({ filter: /[/\\]pacote[/\\]lib[/\\]git\.js$/ }, async (args) => {
-      const code = await Bun.file(args.path).text();
-      if (!code.includes(PACOTE_GIT_FALLBACK)) return undefined;
-      rewritten.add(args.path);
-      return {
-        loader: 'js',
-        contents: code.replace(
-          PACOTE_GIT_FALLBACK,
-          "if ((typeof er.statusCode === 'number' && er.statusCode >= 400) || /^TAR_/.test(er.code)) {",
-        ),
-      };
-    });
-  },
-});
-
 const workerUrlPlugin = (rewritten) => ({
   name: 'opencode-worker-urls',
   setup(build) {
@@ -633,6 +636,7 @@ export const bundleOpenCodeServer = async ({
   const worktreeReleases = new Set();
   const chatCards = new Set();
   const quietSubagentReports = new Set();
+  const retryKinds = new Set();
   const mcpPoolCwds = new Set();
   const generateLocations = new Set();
   const preserveRevertFiles = new Set();
@@ -641,6 +645,7 @@ export const bundleOpenCodeServer = async ({
   const sqliteClients = new Set();
   const rewrittenPluginOptions = new Set();
   const pacoteGitFallbacks = new Set();
+  const wildcardMatches = new Set();
   const result = await Bun.build({
     entrypoints: [entry],
     outdir: outputDir,
@@ -654,6 +659,7 @@ export const bundleOpenCodeServer = async ({
     define: {
       __OPENCODE_SERVER_VERSION__: JSON.stringify(serverVersion),
       'process.env.WS_NO_BUFFER_UTIL': JSON.stringify('1'),
+      'process.env.NODE_ENV': 'process.env.NODE_ENV',
     },
     plugins: [
       claudeAgentSdkPlugin(claudeAgentSdkEntry),
@@ -661,6 +667,7 @@ export const bundleOpenCodeServer = async ({
       headWatchPlugin(headWatches),
       worktreeReleasePlugin(worktreeReleases),
       quietSubagentReportPlugin(quietSubagentReports),
+      retryKindPlugin(retryKinds),
       mcpPoolCwdPlugin(mcpPoolCwds),
       generateLocationPlugin(generateLocations),
       pluginOptionsPlugin(rewrittenPluginOptions, path.join(webRoot, 'opencode-server', 'plugin-secrets.mjs')),
@@ -670,6 +677,7 @@ export const bundleOpenCodeServer = async ({
       undiciPlugin,
       sqliteStatementsPlugin(sqliteClients),
       pacoteGitFallbackPlugin(pacoteGitFallbacks),
+      wildcardMatchPlugin(wildcardMatches),
       v1MigrationPlugin(coreDir),
       nativeLoaderPlugin,
     ],
@@ -679,7 +687,8 @@ export const bundleOpenCodeServer = async ({
     throw new Error('Bundling the OpenCode server failed');
   }
   if (headWatches.size === 0) throw new Error('Failed to rewrite the HEAD watch');
-  if (!quietSubagentReports.size) throw new Error('Failed to hold interim subagent notes');
+  if (quietSubagentReports.size !== 3) throw new Error('Failed to patch OpenCode subagent reports and recovery');
+  if (retryKinds.size !== 2) throw new Error('Failed to pass the request kind and session model to the OpenCode retry hook');
   if (!chatCards.size) throw new Error('Failed to bundle Code Mode chat cards');
   if (worktreeReleases.size !== 5) throw new Error('Failed to bundle Windows worktree release');
   if (preserveRevertFiles.size !== 6) throw new Error('Failed to bundle conversation-only revert staging');
@@ -688,6 +697,7 @@ export const bundleOpenCodeServer = async ({
   if (!sqliteClients.size) throw new Error('Failed to isolate SQLite statements from request contexts');
   if (rewrittenPluginOptions.size === 0) throw new Error('Failed to rewrite OpenCode plugin option resolution');
   if (pacoteGitFallbacks.size === 0) throw new Error("Failed to rewrite pacote's git clone fallback");
+  if (wildcardMatches.size === 0) throw new Error('Failed to replace the OpenCode wildcard regex');
   for (const part of ['defaults', 'shared-directory', 'pool-key']) {
     if (!mcpPoolCwds.has(part)) throw new Error(`Failed to rewrite MCP pooling ${part}`);
   }
@@ -715,6 +725,7 @@ export const bundleOpenCodeServer = async ({
     define: {
       __OPENCODE_SERVER_VERSION__: JSON.stringify(serverVersion),
       'process.env.WS_NO_BUFFER_UTIL': JSON.stringify('1'),
+      'process.env.NODE_ENV': 'process.env.NODE_ENV',
     },
     plugins: [claudeAgentSdkPlugin(claudeAgentSdkEntry), workerUrlPlugin(new Set()), nativeLoaderPlugin],
   });

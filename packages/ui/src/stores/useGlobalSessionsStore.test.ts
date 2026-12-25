@@ -34,6 +34,7 @@ describe('useGlobalSessionsStore', () => {
         activeSessionIds: [],
         activeRootIds: [],
         activeChildrenByParentId: new Map(),
+        allChildrenByParentId: new Map(),
         activeIdsByDirectory: new Map(),
       },
       hasLoaded: false,
@@ -115,6 +116,17 @@ describe('useGlobalSessionsStore', () => {
     });
     expect(useGlobalSessionsStore.getState().activeSessions).toBe(activeSessions);
     expect(useGlobalSessionsStore.getState().structure).toBe(structure);
+  });
+
+  test('keeps and publishes at once a record whose only change is the start of an execution', () => {
+    const ended = buildSession('Session', { time: { created: 1, updated: 2, idle: 2 } });
+    const started = buildSession('Session', { time: { created: 1, updated: 2, idle: 2, busy: 5 } });
+    useGlobalSessionsStore.getState().applySnapshot([ended], []);
+    useGlobalSessionsStore.getState().applySnapshot([started], []);
+
+    expect(useGlobalSessionsStore.getState().entityById.get('ses_1')?.time.busy).toBe(5);
+    // With a newer `updated` it must not wait with the recency-only updates either.
+    expect(isGlobalSessionDeferrableUpdate(ended, { ...started, time: { ...started.time, updated: 3 } })).toBe(false);
   });
 
   test('applies a batch of session upserts in one store publication', () => {

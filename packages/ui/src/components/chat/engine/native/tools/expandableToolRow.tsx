@@ -304,11 +304,11 @@ export function createExpandableToolRow(input: ExpandableToolRowInput, context: 
         const isActive = !isFinal;
         const { start, end } = timing(part.id, state.time, isFinal);
         multi = isPatchTool(tool) && Array.isArray(metadata?.files) && metadata.files.length > 1;
-        const script = scriptPresentation(part, directory, t);
+        const script = scriptPresentation(part, directory, t, nextContext.agents);
         const rowTool = script?.tool ?? (tool || part.tool);
         const normalized = tool === part.tool ? part : { ...part, tool };
         const descriptionPath = script ? null : getToolDescriptionPath(normalized, state, directory);
-        const plainDescription = script?.detail ?? getToolDescription(normalized, state, directory, t);
+        const plainDescription = script?.detail ?? getToolDescription(normalized, state, directory, t, nextContext.agents);
         const output = state.output;
         const guest = presentation ? renderGuestToolHeader(presentation, { input: toolInput, output, metadata }) : null;
         const detail = guest?.subtitle ?? describeOpenChamberRow(normalized, toolInput, output, t)
@@ -345,7 +345,7 @@ export function createExpandableToolRow(input: ExpandableToolRowInput, context: 
         syncClass(chevronContainer, `absolute inset-0 transition-opacity flex items-center justify-center ${chevronOpacity}`);
         busy.update(isActive && !isError, cn(TOOL_ROW_TITLE_CLASS, 'flex-shrink-0', shellTitle && SHELL_DESCRIBED_NAME_CLASS), 300,
             nextContext.toolRows?.clockPaused || nextContext.toolRows?.callsAwaitingPermission?.has(part.callID));
-        syncColor(title, isError ? ERROR_COLOR : DESCRIPTION_COLOR);
+        syncColor(title, isError ? ERROR_COLOR : nextContext.toolRows?.resolveAccent?.(part) ?? DESCRIPTION_COLOR);
         syncAttribute(title, 'title', multi ? undefined : displayName);
         syncText(titleText, displayName);
 
@@ -365,13 +365,13 @@ export function createExpandableToolRow(input: ExpandableToolRowInput, context: 
             if (canQuickOpen && quick.parentElement !== titles) titles.append(quick);
             else if (!canQuickOpen) quick.remove();
             syncClass(titles, cn('flex items-center min-w-0 flex-1', canQuickOpen || subagentSessionId ? 'gap-1' : 'gap-2'));
-            agentLabel = subtaskAgentLabel(subagentAgent(toolInput));
+            agentLabel = subtaskAgentLabel(nextContext.agents, subagentAgent(toolInput), t);
             const subtaskLabel = subtaskSession ? t('chat.toolPart.openSubtask', { type: agentLabel }) : undefined;
             syncAttribute(subtask, 'aria-label', subtaskLabel);
             syncAttribute(subtask, 'data-row-tooltip', subtaskLabel);
             if (subtaskSession && subtask.parentElement !== titles) titles.append(subtask);
             else if (!subtaskSession) subtask.remove();
-            const showDuration = (script || isShellTool(tool) || isTaskTool || part.tool === 'openchamber_image') && !header?.durationUnknown;
+            const showDuration = (script || isShellTool(tool) || isTaskTool || part.tool === 'openchamber_image' || part.tool === 'generate_video') && !header?.durationUnknown;
             const durationNode = duration.update(showDuration ? start : undefined, end, isActive && !nextContext.toolRows?.clockPaused);
             const labelText = header?.label === 'stopped' ? t('chat.toolPart.background.stoppedLabel') : t('chat.toolPart.background.label');
             if (header?.label) label.sync(labelText, cn('flex-shrink-0 text-muted-foreground', TOOL_ROW_DESCRIPTION_CLASS));

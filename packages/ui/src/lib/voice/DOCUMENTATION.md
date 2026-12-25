@@ -19,6 +19,7 @@
 - In Capacitor mobile, automatic readings require a visible document and a confirmed active app. Replies skipped in the background are consumed locally without taking a cross-window claim. Web, desktop, VS Code, and hosted mobile allow automatic readings in the background.
 - A native mobile background transition invalidates a pending automatic start even if the user returns before preparation completes. Session changes, replacement, and disabling automation also invalidate pending starts on every runtime.
 - Providers call `beforePlayback` after asynchronous preparation and before scheduling audible audio. Once the first chunk starts, foreground changes do not prevent subsequent chunks.
+- A failed server reading shows its error only while it is current. An automatic reading that became ineligible before playback started ends without an error; once it has started, a failure is shown.
 - Manual readings do not require foreground eligibility. A replaced reading must never begin late.
 - On desktop Linux, browser speech rejects an empty voice list after voice discovery, before taking playback ownership. Callers finish the reading on rejection so a missing speech-dispatcher backend cannot leave it marked as playing. Other platforms, Android included, go on to speak with the default voice, because an empty list there does not prove synthesis is unavailable.
 - Android WebViews can report a Linux platform. Desktop Linux detection excludes Android so its empty voice list does not prevent default-voice playback.
@@ -47,6 +48,8 @@ Recognition starts synchronously in the user gesture path to preserve mobile Saf
 ### Why audio unlock uses a gesture and not a playback retry
 
 Audio context resume and explicit unlock run from a user gesture to satisfy browser autoplay restrictions. Unlock plays silent audio and speaks a silent mobile utterance so later synthesis can proceed; synthesis also leaves 50 ms after context resume for audio readiness.
+
+Local Preview and manual Read Aloud resume the shared context and schedule a silent buffer during the tap. Summarization and synthesis can outlast that gesture. Audible playback still waits for the playback guard and audio focus.
 
 ### Why sanitization preserves inline words and not code blocks
 

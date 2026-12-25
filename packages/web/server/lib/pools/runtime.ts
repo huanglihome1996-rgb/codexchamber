@@ -1,10 +1,12 @@
 import { z } from 'zod';
+import { createMessageId } from '../dispatch-results/runtime.js';
 import { OpenChamberControlError } from '../openchamber-control/error.js';
+import { formatSyntheticConflictWarning, sendSyntheticWithConflictRecovery } from '../opencode/synthetic-conflict.js';
 import type { JsonValue } from '../shared/json-values.js';
 import { WORKFLOW_PARKED } from '../workflows/agent-session.js';
-import type { DeliveredTurn, SyntheticMessage, WorkflowAgentSessions } from '../workflows/contracts.js';
+import type { DeliveredTurn, SyntheticMessage, WorkflowAgentSessions, WorkflowTurnOutcome } from '../workflows/contracts.js';
 import { agentTurnKey, createWorkflowAgentRouter, type MachineAgentPort } from '../workflows/machine-agents.js';
-import { createInput, workerReport, type Attempt, type Item, type Pool, type Report, type Usage } from './contracts.js';
+import { createInput, readWorkerReport, type Attempt, type Item, type Pool, type Report, type Usage } from './contracts.js';
 import { claim, create, eligibleTasks, enqueue, heldResources, mutate, projection, resourcesFor, settle, validateReport } from './queue.js';
 import { createWorkerAccess } from './worker-access.js';
 import { captureArtifacts, capturedArtifacts, discardStagedArtifacts } from './artifacts.js';
@@ -44,6 +46,7 @@ export function createPoolRuntime(options: Options) {
   const agents = createWorkflowAgentRouter(options);
   const live = new Map<string, AbortController>();
   const delivering = new Set<string>();
+  const rotatedNotes = new Set<string>();
   let closed = false;
   let retry: ReturnType<typeof setTimeout> | undefined;
   const list = store.owned;
@@ -69,25 +72,49 @@ export function createPoolRuntime(options: Options) {
   const supervision = createSupervision({ update, wake, events: options.events });
 
   async function deliver(pool: Pool, note: Pool['outbox'][number]) {
-    if (delivering.has(note.id)) return;
-    delivering.add(note.id);
+    let currentId = note.id;
+    if (delivering.has(currentId)) return;
+    const reserved = [currentId];
+    delivering.add(currentId);
     try {
       try {
-        await options.postSynthetic(pool.owner, {
-          id: note.id, description: 'Squad', text: shownNote(note.text), delivery: 'steer', resume: true,
-          metadata: { source: 'openchamber-pool', poolId: pool.poolId, kind: note.kind },
+        const outcome = await sendSyntheticWithConflictRecovery(currentId, {
+          isCurrent: () => !closed && Boolean(store.get(pool.poolId)?.outbox.some(n => n.id === currentId)),
+          send: (id) => options.postSynthetic(pool.owner, {
+            id, description: 'Squad', text: shownNote(note.text), delivery: 'steer', resume: true,
+            metadata: { source: 'openchamber-pool', poolId: pool.poolId, kind: note.kind },
+          }),
+          rotateId: rotatedNotes.has(currentId) ? undefined : async (conflictingId) => {
+            const nextId = createMessageId(Date.now());
+            reserved.push(nextId);
+            delivering.add(nextId);
+            const rotated = update(pool.poolId, current => {
+              const target = current.outbox.find(n => n.id === conflictingId);
+              if (!target) return false;
+              target.id = nextId;
+              return true;
+            });
+            if (!rotated) return null;
+            rotatedNotes.delete(conflictingId);
+            rotatedNotes.add(nextId);
+            currentId = nextId;
+            return nextId;
+          },
+          onConflict: (event) => console.warn(formatSyntheticConflictWarning('pools', { sessionID: pool.owner, entityId: pool.poolId }, event)),
         });
+        if (outcome === 'aborted') return;
       } catch (error) {
-        if (!z.object({ status: z.union([z.literal(409), z.literal(404)]) }).safeParse(error).success) throw error;
+        if (!z.object({ status: z.literal(404) }).safeParse(error).success) throw error;
       }
+      rotatedNotes.delete(currentId);
       update(pool.poolId, current => {
-        current.outbox = current.outbox.filter(n => n.id !== note.id);
+        current.outbox = current.outbox.filter(n => n.id !== currentId);
         return true;
       });
     } catch {
       later();
     } finally {
-      delivering.delete(note.id);
+      for (const id of reserved) delivering.delete(id);
     }
   }
 
@@ -109,12 +136,12 @@ export function createPoolRuntime(options: Options) {
       Object.assign(attempt, patch);
       supervision.watch(poolId, attempt);
     };
-    const complete = (text: string, error?: string, idleId?: string) => update(poolId, state => {
+    const complete = (text: string, error?: string, idleId?: string, context?: string) => update(poolId, state => {
       const task = current(state);
       if (!task) return false;
       const delivered = task.attempt?.delivered;
       state.outbox = state.outbox.filter(note => note.kind !== 'stall' || note.key !== task.key);
-      settle(state, task, text, error, delivered ? delivered.usage : usage, idleId);
+      settle(state, task, text, error, delivered ? delivered.usage : usage, idleId, context);
       if (!error) checkLinks(state);
       return true;
     });
@@ -130,7 +157,7 @@ export function createPoolRuntime(options: Options) {
       clearTimeout(timer);
     };
     const execute = async () => {
-      if (pool.state === 'stopping' && !attempt.sessionId && !attempt.placed) throw new Error('Stopped before dispatch');
+      if ((pool.state === 'stopping' || attempt.resolution) && !attempt.sessionId && !attempt.placed) throw new Error('Stopped before dispatch');
       const common = {
         runId: poolId, agentKey: item.key, requestId: fence, signal,
         readDelivered(sessionId: string, idle: string | null) {
@@ -149,7 +176,13 @@ export function createPoolRuntime(options: Options) {
       if (attempt.sessionId && (attempt.admitted || !attempt.placed || afterIdleId)) {
         const request = { ...common, directory: attempt.placed?.directory ?? directory, sessionId: attempt.sessionId };
         if (await agents.sessionGone(request)) throw new Error('Worker session was deleted');
-        if (attempt.admitted) return agents.attach({ ...request, afterIdleId });
+        if (attempt.admitted) {
+          const reported = () => {
+            const state = store.get(poolId);
+            return Boolean(state && current(state)?.attempt?.report);
+          };
+          return agents.attach({ ...request, afterIdleId, reported });
+        }
         return agents.followUp({ ...request, admission, onPrompt, text: prompt });
       }
       const started = await agents.start({
@@ -166,9 +199,11 @@ export function createPoolRuntime(options: Options) {
       return started.outcome;
     };
     const settled = execute().finally(() => closed ? undefined : readSpend().catch(() => undefined));
-    void settled.then(result => {
+    void settled.catch((error): WorkflowTurnOutcome => ({ state: 'error', text: '', errorMessage: reason(error) || 'Worker failed' })).then(result => {
       if (closed) return;
-      complete(result.text, result.state === 'completed' ? undefined : result.errorMessage || result.state, result.idleId);
+      const state = store.get(poolId);
+      const finishing = state && current(state)?.attempt?.resolution?.decision === 'finish';
+      complete(result.text, finishing || result.state === 'completed' ? undefined : result.errorMessage || result.state, result.idleId, result.context);
     }).catch(error => {
       if (!closed) complete('', reason(error) || 'Worker failed');
     }).catch(() => later()).finally(() => {
@@ -230,14 +265,17 @@ export function createPoolRuntime(options: Options) {
       for (const item of pool.tasks) {
         const attempt = item.attempt;
         if (!attempt) continue;
-        if (!live.has(attempt.fence) && (enabled || attempt.admitted || pool.state === 'stopping')) {
+        const stopping = pool.state === 'stopping' || Boolean(attempt.resolution);
+        if (!live.has(attempt.fence) && (enabled || attempt.admitted || stopping)) {
           run(pool, item, attempt);
           started = true;
         }
-        if (pool.state === 'stopping') {
-          if (!attempt.sessionId || (attempt.placed && !attempt.admitted && !attempt.report && !attempt.delivered)) {
+        if (stopping) {
+          later();
+          const unanswered = attempt.placed && !attempt.admitted && !attempt.report && !attempt.delivered;
+          if (pool.state === 'stopping' ? !attempt.sessionId || unanswered : !attempt.sessionId && !attempt.placed) {
             live.get(attempt.fence)?.abort();
-          } else void agents.interrupt(attempt.placed?.directory ?? pool.directory, attempt.sessionId);
+          } else if (attempt.sessionId) void agents.interrupt(attempt.placed?.directory ?? pool.directory, attempt.sessionId);
         }
       }
       if (started) options.changed(pool.owner, projection(pool));
@@ -271,8 +309,8 @@ export function createPoolRuntime(options: Options) {
     }
   }
 
-  function receiveReport(session: string, id: string, input: z.infer<typeof workerReport>, remote?: Remote, poolFence?: string, poolReportId?: string) {
-    const { artifacts, ...body } = input;
+  function receiveReport(session: string, id: string, input: ReturnType<typeof readWorkerReport>, remote?: Remote, poolFence?: string, poolReportId?: string) {
+    const { artifacts, help, ...body } = input;
     const fence = remote?.fence ?? z.string().min(1).parse(poolFence);
     const reportId = z.string().min(1).max(512).optional().parse(remote?.reportId ?? poolReportId);
     let duplicate = false;
@@ -285,10 +323,15 @@ export function createPoolRuntime(options: Options) {
         duplicate = true;
         return false;
       }
-      if (attempt.delivered || attempt.report) return false;
+      if (attempt.report) throw new OpenChamberControlError('Your final report for this attempt is already accepted. Nothing more to send, end your turn.', 409);
+      if (attempt.delivered || attempt.resolution) return false;
       attempt.sessionId = session;
       if (reportId) (attempt.reportIds ??= []).push(reportId);
       const report: Report = { ...body, knowledge: body.knowledge ?? [], tasks: body.tasks ?? [] };
+      if (help) {
+        attempt.requestedHelp = true;
+        report.question = `Help requested for attempt ${task.attempts}: ${help.task}\nWhy: ${help.reason}`;
+      }
       if (artifacts?.length) {
         const captured = remote ? capturedArtifacts.parse(remote.captured) : captureArtifacts(fence, artifacts);
         report.artifacts = store.saveArtifacts(id, task.key, artifacts, captured);
@@ -320,7 +363,7 @@ export function createPoolRuntime(options: Options) {
   }
 
   function workerAction(session: string, id: string, action: string, raw: JsonValue, remote?: Remote, poolFence?: string, poolReportId?: string) {
-    return action === 'report.send' ? receiveReport(session, id, workerReport.parse(raw), remote, poolFence, poolReportId) : access.workerAction(session, id, action, raw, remote, poolFence);
+    return action === 'report.send' ? receiveReport(session, id, readWorkerReport(raw), remote, poolFence, poolReportId) : access.workerAction(session, id, action, raw, remote, poolFence);
   }
 
   async function executeAction(action: string, input: { squad?: unknown; squadId?: unknown; poolFence?: unknown; poolReportId?: unknown }, owner?: string | null) {
@@ -371,6 +414,7 @@ export function createPoolRuntime(options: Options) {
 
   function shutdown() {
     closed = true;
+    rotatedNotes.clear();
     access.shutdown();
     clearTimeout(retry);
     for (const controller of live.values()) controller.abort(WORKFLOW_PARKED);

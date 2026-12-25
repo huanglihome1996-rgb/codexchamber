@@ -52,11 +52,12 @@ import type { IslandHandle, IslandSink } from '../islandHub';
 import {
   RunnableCodeIsland, NativeMarkdownIslands, type IslandEntry, type IslandRenderState,
 } from './markdownIslands';
+import { markdownInlineWidgetLink } from '../../../markdown/markdownInlineWidget';
 import { renderHast, writeHastProperties } from './markdownDom';
 
 export interface NativeMarkdownOptions extends Pick<MarkdownContentProps,
   'variant' | 'className' | 'mode' | 'mediaMode' | 'directory' | 'sessionId' | 'enableFileReferences'
-  | 'disableLinkSafety' | 'onShowPopup' | 'theme' | 'uiBlocks' | 'svgFences' | 'literalText' | 'guestLinks'
+  | 'disableLinkSafety' | 'onShowPopup' | 'theme' | 'uiBlocks' | 'svgFences' | 'literalText' | 'guestLinks' | 'inlineWidgets'
 > {
   messageId: string;
   unsettledPart?: boolean;
@@ -333,7 +334,7 @@ export class NativeMarkdownView {
         ? (source) => confirmCodePaths(source, this.directory, this.isVSCode ? 40 : 80, confirmFile)
         : undefined,
     });
-    const { sessionId, messageId, guestLinks } = this.options;
+    const { sessionId, messageId, guestLinks, inlineWidgets } = this.options;
     const plugins: PluginConfig = { code, math: markdownMath, cjk: getMarkdownCjk(false), renderers: markdownLanguageRenderers };
     syncAttribute(this.root, 'data-oc-file-references', fileReferences ? 'enabled' : 'disabled');
     return {
@@ -349,6 +350,7 @@ export class NativeMarkdownView {
         svgFences: Boolean(this.options.svgFences),
         disableLinkSafety: this.options.disableLinkSafety ?? this.options.user,
         guestLinks: guestLinks?.length ? guestLinks : null,
+        inlineWidgets: inlineWidgets?.length ? inlineWidgets : null,
         chatTableExpansion: !this.options.user && this.variant === 'assistant',
         theme: this.theme,
         mermaidControls: defaultMermaidControls,
@@ -527,7 +529,7 @@ export class NativeMarkdownView {
       };
       const activate = (event: MouseEvent | KeyboardEvent) => {
         if (path) {
-          activateMarkdownFile(event, (external) => { void this.actions?.openFile(raw, path ?? undefined, external); });
+          activateMarkdownFile(event, (external) => { void this.actions?.openTapped(raw, () => block.active, 'path', external, path); });
         } else if (!('key' in event) && this.state?.presentation.fileNavigation && !this.state.presentation.fileReferences) {
           activateTappedInlineCode(event, () => { void this.actions?.openTapped(raw, () => block.active && code.isConnected); });
         }
@@ -557,7 +559,7 @@ export class NativeMarkdownView {
     }
     if (route.extensionInstall || mediaInside(node) || (
       presentation.loopbackPreview && this.directory && isLoopbackHttpUrl(href)
-    )) {
+    ) || markdownInlineWidgetLink(presentation.inlineWidgets, href, route)) {
       this.renderIsland(parent, node, block, incomplete, 'span');
       return;
     }
@@ -776,7 +778,7 @@ export class NativeMarkdownView {
       const target = event.target.closest('[data-openchamber-file-link="true"]');
       const raw = target?.getAttribute('data-openchamber-file-ref');
       if (raw) activateMarkdownFile(event, (external) => {
-        void this.actions?.openFile(raw, target?.getAttribute('data-openchamber-file-path') ?? undefined, external);
+        void this.actions?.openTapped(raw, () => block.active, 'path', external, target?.getAttribute('data-openchamber-file-path'));
       });
     };
     if (!this.options.user) {

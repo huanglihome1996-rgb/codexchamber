@@ -662,6 +662,8 @@ button:enabled:hover > .oc-action-disc:not([data-idle]) {
   --oc-sidebar-gap: 0px;
 }
 
+/* A zone closed at rest drops this inline (`ContextPanel`): a clip path also
+   clips the fixed stage on which a browser page is captured. */
 .oc-sidebar-resize + div :is([data-context-zone="left"], [data-context-zone="bottom"]) {
   overflow-clip-margin: 16px;
   clip-path: inset(0 0 0 -16px);
@@ -1357,7 +1359,9 @@ html[data-glass-redraw-guard] body::before {
 /* Toast countdown (components/ui/sonner.tsx): the ring around the close cross
    is drawn only on a toast that closes by itself, full when it appears and
    empty when it goes. It holds while the toasts are spread out under the
-   pointer, which is when sonner holds its timer. */
+   pointer, which is when sonner holds its timer. Toasts the app itself keeps
+   spread (oc-toaster-spread) keep counting until the pointer is on them. A toast whose
+   action has a fixed deadline (oc-toast-keep-reachable) never pauses. */
 .oc-toast-ring {
   display: none;
   opacity: 0.55;
@@ -1370,7 +1374,8 @@ html[data-glass-redraw-guard] body::before {
   animation: oc-toast-countdown var(--oc-toast-duration, 4000ms) linear forwards;
 }
 
-[data-sonner-toast][data-expanded='true'].oc-toast-timed .oc-toast-ring {
+[data-sonner-toaster]:not(.oc-toaster-spread) [data-sonner-toast][data-expanded='true'].oc-toast-timed:not(.oc-toast-keep-reachable) .oc-toast-ring,
+[data-sonner-toaster].oc-toaster-spread:hover [data-sonner-toast].oc-toast-timed:not(.oc-toast-keep-reachable) .oc-toast-ring {
   animation-play-state: paused;
 }
 

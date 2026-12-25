@@ -13,8 +13,10 @@ operation contracts belong to the runtime APIs and source-control modules.
 
 ### Comparison references
 
-- A comparison base must resolve to an existing ref and must differ from both
-  the current branch and its remote copy. A guessed `main` cannot make a
+- A comparison base must resolve to an existing ref and must never be the
+  current branch itself. Automatic detection also skips the current branch's
+  remote-tracking copy; an explicit choice may name that copy, which compares
+  the local branch with what was pushed. A guessed `main` cannot make a
   comparison available by itself.
 - Remote branch matching compares the whole branch name after the remote
   prefix. A suffix match would mistake `origin/feature/main` for `main`.
@@ -78,7 +80,11 @@ operation contracts belong to the runtime APIs and source-control modules.
 - An unreadable repository shows Git's diagnostic and retry. Initialization is
   unavailable because failure to read a repository does not establish its
   absence. Home and disk roots also exclude initialization because a repository
-  there would cover every file.
+  there would cover every file. A readable nested repository the user picked
+  shows its own content even when the project root is unreadable, as a worktree
+  inside a bare clone does. An automatic selection keeps the root's diagnostic.
+  `repositoriesKnown` is true for such a pick once discovery has answered:
+  surfaces wait for it to open a file, and an unreadable root never answers.
 - Once a repository becomes readable again, recovery re-reads its binding so a
   `safe.directory` refusal cannot leave a stale blocker behind.
 - Failed durable-operation reads and writes retain the blocker. An immediate
@@ -333,6 +339,7 @@ operation contracts belong to the runtime APIs and source-control modules.
   scope at the press, so the push and the refresh after it go to that
   repository whichever one is open when the commit returns. The header's
   sync state is per repository for the same reason.
+  Only the commit box reads the draft as it changes (`useCommitDraft` in `CommitSection`). The panels that call `useCommitBox` read it from the store when a commit, a generation or an insert runs, so a key in the message renders the commit box alone.
 - A sync, publish or push prepared in one repository stays valid when another
   repository is opened (`useGitPublishChooser`): only a change of that
   repository's branch, a runtime change or the panel closing makes it stale.
@@ -478,6 +485,13 @@ copy before a local branch. Explicit `refs/heads/` choices stay local, and refs
 on other remotes are rejected because matching names can belong to different
 projects. The shared base-selection precedence remains documented in the parent.
 
+### Why an explicit choice of the branch's own remote copy and not hiding it
+
+The picker lists every branch except the local branch itself, and comparing a
+branch with what was pushed is a real comparison. Automatic detection still
+skips the copy so a fresh tab never defaults to comparing a branch with itself,
+while a person choosing it asks for the unpushed range.
+
 ### Why a create form after closure and not a read-only preview
 
 A closed or merged request remains visible as branch history while the form
@@ -500,6 +514,15 @@ old folder reaches the new server.
 ### Why one unified Git & Changes surface and not two rail icons
 
 Git operations and inline diffs share the same working-tree loop: staging files or hunks, reviewing edits, and committing. Merging them into the retained `git` surface removes the tab-switch ping-pong, adapts automatically between narrow inline accordions and wide master-detail without a manual tree toggle, and keeps `DiffViewOptionsMenu` (`equalizer-2`) separate from repository operations in `···`.
+
+### Why the diff layout comes from one shared hook
+
+`useDiffLayout` (`../diffView/diffLayout.ts`) applies the Diff layout setting for
+this panel and for `DiffView`. Each used to read the setting itself, and here
+Dynamic fell through to inline. Dynamic shows new files inline and modified files
+side by side in a window at least 1100 px wide. The options menu shows what a
+modified file gets. Chat previews and the walkthrough keep Dynamic inline on
+purpose; see their own documents.
 
 ### Why the graph shares the commit list
 
@@ -544,6 +567,10 @@ Measured on the production build with 60 changed files beside a 120-turn chat
 (2026-11-28, three alternating runs a side), the rows' memo took JavaScript per
 open from 62 to 72 ms down to 50 to 56 ms and the click's task from about 31 to
 26 ms.
+
+### Why the commit box reads its own draft and not the panel
+
+`useCommitBox` subscribed the panel that called it, `GitViewBody` or the phone's `MobileChangesPane`, to the draft store, so each key in the commit message rendered the whole panel. In the wide layout every changed-file and folder row of the tree rendered with it, because the panel hands the commit box to the changes body as a slot and `ChangesPanel` and its rows get new props on every render. The panels show nothing of the draft, and their handlers read it from the store when they run, so `CommitSection` subscribes itself (`useCommitDraft`). Memoizing `ChangesPanel` and its rows would have spared the rows and still rendered the panel body on every key. Measured on 2026-12-21, before and after back to back: on the diagnostic build a key rendered 1,014 components with 100 changed files and 3,663 with 500 in the wide layout, and 70 in the narrow one; it now renders 2 in each. On the production build with 500 changed files in the wide layout, the median input task of a key went from 39.9 to 7.2 ms and the median time to the next frame from 90.1 to 57.4 ms (90 keys a side).
 
 ### Why windowed narrow rows and not content-visibility
 

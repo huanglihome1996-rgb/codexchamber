@@ -11,11 +11,11 @@ const nodeNoProxy = (noProxy: string) => noProxy === '*' ? noProxy : `${noProxy}
 
 const readVariable = (env: NodeJS.ProcessEnv, name: string) => String(env[name]?.trim() || env[name.toLowerCase()]?.trim() || '').trim();
 
-interface ProxyEnv {
+type ProxyEnv = {
   NO_PROXY: string;
   HTTP_PROXY?: string;
   HTTPS_PROXY?: string;
-}
+};
 
 type ProxyHttpModule = typeof http & { setGlobalProxyFromEnv?: (env: ProxyEnv) => (() => void) | undefined };
 
@@ -74,6 +74,21 @@ export const applyOutboundProxyFromEnv = ({ env = process.env, httpModule = http
     return false;
   }
   return true;
+};
+
+export const withOutboundProxyFromEnv = async <T>(run: () => Promise<T>) => {
+  const proxyEnv = resolveOutboundProxyEnv(process.env);
+  let restore: (() => void) | undefined;
+  try {
+    restore = proxyEnv ? proxyHttp.setGlobalProxyFromEnv?.({ ...proxyEnv, NO_PROXY: nodeNoProxy(proxyEnv.NO_PROXY) }) : undefined;
+  } catch {
+    console.warn('Could not apply the proxy from HTTP_PROXY/HTTPS_PROXY.');
+  }
+  try {
+    return await run();
+  } finally {
+    restore?.();
+  }
 };
 
 let configuredUrl = '';

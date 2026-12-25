@@ -5,6 +5,7 @@ import { isCapacitorMobileApp } from '@/apps/mobileNativeChrome';
 import { DesktopHostSwitcherInline } from '@/components/desktop/DesktopHostSwitcherInline';
 import { toast } from '@/components/ui';
 import { Button } from '@/components/ui/button';
+import { DisclosureSummary } from '@/components/ui/disclosure-summary';
 import { OverlayContainerContext } from '@/components/ui/overlay-container';
 import { Spinner } from '@/components/ui/spinner';
 import type { RuntimeAPIs } from '@/lib/api/types';
@@ -24,6 +25,16 @@ const leaveForServerList = async () => {
   const { suppressAutoConnectUntilManualConnect } = await import('@/apps/mobileConnections');
   suppressAutoConnectUntilManualConnect();
   switchRuntimeEndpoint({ apiBaseUrl: '', clientToken: null, runtimeKey: MOBILE_DISCONNECTED_RUNTIME_KEY });
+};
+
+export const ServerListButton: React.FC<{ size?: 'sm' }> = ({ size }) => {
+  const { t } = useI18n();
+  if (!isCapacitorMobileApp()) return null;
+  return (
+    <Button type="button" size={size} variant="outline" onClick={() => void leaveForServerList()}>
+      {t('mobile.connect.cancelPassword')}
+    </Button>
+  );
 };
 
 const restartActionFor = (unavailable: ServerUnavailability): RestartAction => {
@@ -113,11 +124,7 @@ const ServerUnavailableNotice: React.FC<{
         {checking || busy === 'retry' ? <Spinner className="size-4" aria-hidden /> : null}
         {t('connection.unavailable.checkAgain')}
       </Button>
-      {unavailable === 'server' && isCapacitorMobileApp() ? (
-        <Button type="button" size={warm ? 'sm' : undefined} variant="outline" onClick={() => void leaveForServerList()}>
-          {t('mobile.connect.cancelPassword')}
-        </Button>
-      ) : null}
+      {unavailable === 'server' ? <ServerListButton size={warm ? 'sm' : undefined} /> : null}
       <Button type="button" size={warm ? 'sm' : undefined} variant="ghost" onClick={() => void copyLogs()} disabled={warm ? busy !== null : busy === 'logs'}>
         {t('connection.unavailable.copyLogs')}
       </Button>
@@ -129,7 +136,7 @@ const ServerUnavailableNotice: React.FC<{
     <div data-connection-notice className="flex flex-wrap items-baseline gap-x-3 rounded-t-lg bg-background px-2 py-1 typography-meta text-muted-foreground">
       <div aria-hidden="true">{warmMessage}</div>
       <details className="open:basis-full">
-        <summary className="cursor-pointer py-1">{t('connection.unavailable.options')}</summary>
+        <DisclosureSummary className="py-1">{t('connection.unavailable.options')}</DisclosureSummary>
         {actions}
       </details>
     </div>

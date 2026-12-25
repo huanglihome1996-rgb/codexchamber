@@ -48,9 +48,10 @@ list itself, since they are fixed-position. The fade stays on the glass element 
 with opacity below 1 is a backdrop root and the blur would go flat mid-fade.
 Exit needs `AnimatePresence` around the conditional popup, so each dock keys
 its panel there (BTW keys each stage, forms key the draft's identity: runtime,
-directory, session and form id); switching panels cross-fades. The frame's clearance cleanup leaves the variable alone while
-another panel is still mounted, because the outgoing panel unmounts after the
-incoming one has written its own height.
+directory, session and form id); switching panels cross-fades. Panels overlap
+during that fade, and only the newest mounted panel owns the clearance, so an
+exiting panel that resizes or unmounts cannot overwrite or clear the offset
+the incoming panel wrote (`Why the newest floating panel owns the clearance`).
 
 `FormDock` is the agent's question (a v2 form request) for the composer's
 session, one field per step with a segment row, Back / Next, and Submit in
@@ -87,7 +88,16 @@ fields would open with the old answer. A form settled while the sheet shows
 another fork, or is closed, keeps its draft until OpenCode creates a form with
 that id again: `sync-event-dispatch.ts` drops every draft of a `form.created`
 whose id is not pending in its session, so the new request starts empty, while
-a fork whose form is still pending gets its answer back.
+a fork whose form is still pending gets its answer back. One case keeps the
+draft: the same question posted again (same title, metadata and fields as the
+question this page already recorded under that session and id,
+`isRepostedQuestion`), which is how a plugin restores it after an OpenCode
+restart. Every surface also ignores a draft whose signature (`formSignatureOf`:
+title and full fields, not only their keys, read through the index's schema so
+the chat's form and Overview's trimmed one agree) is not the shown form's, so an answer
+never moves to a form replaced under the same id while it was pending.
+A reply or cancel that ends after such a replacement leaves the new form and its
+draft alone, and one still waiting to be sent is not sent (`watchFormReplacement`).
 
 With Settings → Chat → Composer → Questions set to "In the chat"
 (`questionsInChat` in `useUIStore`, a device-local key), `ChatContainer`
@@ -244,17 +254,37 @@ other. The parent follows session ancestry across directories. When the
 composer or transcript has two forms with the same ID, each card keeps its
 own session, answer draft and reply target.
 
-The read-only banner also carries, as its top rows, every composer row that
+The read-only banner also carries, as its top rows, a quiet child metadata row (`ReadOnlySessionMetaRow`: agent, model and reasoning level shared with `useSubagentRows`, live or worktree branch, and a clickable parent link) followed by every composer row that
 says what the session waits on or runs (`ReadOnlySessionRows`: trust pause,
 worktree setup, goal, auto-review, PR watch, extension waits, background
 commands, the queue), the same components in the same order, because a lead's
 worker is read-only and still waits, and its own chat is where the user sees
-what it waits on and stops it. Rows that feed the next message (suggestion,
+what it runs on, what it waits on and stops it. Rows that feed the next message (suggestion,
 done and review hints, the agent for the next message, reverted messages) stay
 out, and queued messages there offer reorder and remove but no Edit or Send:
 nobody writes into a session another agent runs until they take it over. A
 folder the banner already names (outside the project, or gone) hides the trust
 pause row, as the composer's folder-missing row does.
+
+### Why child session metadata lives in `ReadOnlyPromptBanner` and not the header or tab strip
+
+When Session Tabs are enabled on desktop, `Header.tsx` hands its center space to
+the fixed-width `SessionTabsStrip` and hides the centered session title and
+context, and Work Status may be closed. Putting `ReadOnlySessionMetaRow` inside
+`ReadOnlyPromptBanner` (rather than adding another strip to `Header.tsx` or
+crowding `w-44` tabs) keeps agent, model, effort, git branch, and lead
+navigation visible on desktop, mobile, and VS Code inside the banner that
+already measures transient composer height via `data-composer-transient`. It
+shares `resolveSessionIdentity` with `useSubagentRows` so reasoning effort
+follows the same catalog rules, except that only this row names an explicit
+effort for a model missing from the catalog (`showUncatalogedEffort`; Work
+Status shows effort for catalog models alone), reads sync stores strictly from the column's
+admitted transcript directory (never bootstrapping an unadmitted or missing
+`session.directory`), hides its parent button when `hideReturnToParent` is true
+(such as a pinned side-chat origin session), and hides branch labels for chat
+directories, archived spaces, outside/missing-folder banners, and detached
+`HEAD` so stale worktree metadata cannot contradict live git status or folder
+warnings.
 
 The composer's top rows render inside the box and inside the mobile pill, so
 the surface stays one shape. Top to bottom: the session's folder being gone
@@ -484,13 +514,13 @@ glyph in the muted text. Which glyph it shows:
   whole length of a run pulled the eye; the bare Stop shown beside
   Send (below) takes the same red square;
 - a turn running, input with content: the action takes the same path as
-  plain Enter under the follow-up setting: with Queue it shows the same
+  the primary send shortcut under the follow-up setting: with Queue it shows the same
   clock (`time`) as the queue row, queues the message and is
   labelled "Queue message", with Steer it steers into the running turn.
   Steer, shell input, BTW, a waiting page and local or extension commands keep
   the send arrow because the action does not queue there.
-  Ctrl/Cmd+Enter sends now instead of the setting's choice, as it does for
-  Enter;
+  The alternate shortcut uses the opposite behavior for one draft:
+  Ctrl/Cmd+Enter when Enter sends, Ctrl/Cmd+Shift+Enter when Enter inserts a newline;
 - a confirmed outage: the action is disabled. Send keeps the arrow and is
   labelled "Reconnect to send", and Stop is labelled "Reconnect to stop". The
   clock is not shown, because nothing can queue while the server is
@@ -598,8 +628,24 @@ grows by it and the transcript's tail spacer by its reserve twin
 `--chat-floating-panel-reserve` (equal to it except while a panel holds its
 room, see the question dock above; so the frame never covers the last rows), and the column carries `data-floating-panel` while any frame is
 mounted so the recap hint hides instead of landing over the transcript.
-Unmounting clears the offset and the marker; resizing or collapsing the frame
-updates it.
+Only the newest mounted frame publishes the offset and reserve: an older
+frame still fading out may resize, but keeps its measurement without
+overwriting the replacement, and unmounting the newest republishes the newest
+remaining frame. Unmounting the last clears the offset and the marker;
+resizing or collapsing the active frame updates it.
+
+### Why the newest floating panel owns the clearance and reserve
+
+An exiting panel stays mounted after the one replacing it, and it can still
+resize during its exit fade, for example when the mobile keyboard closes as a
+collapsed BTW strip replaces the expanded sheet. A count of mounted panels
+could not tell that resize was stale, so the exiting sheet published its
+large height after the strip's small height and the final unmount left the
+large value behind: the status pill and scroll button floated above the strip
+and the tail spacer kept a blank gap. Keeping the mounted panels in mount
+order makes the newest one the only publisher; older entries keep their last
+measured values so removing the newest can restore the remaining panel, and
+the last removal withdraws the offset and marker.
 
 ## Floating composer
 
@@ -1131,7 +1177,7 @@ caret). There are no thumbnails above the input.
   chip whose file is gone draws dashed with a tooltip saying so, instead of
   turning into bracketed text.
 - A click on a chip opens what it stands for (`onChipOpen` in the language
-  context): an image, a text file or a PDF in its dialog, as in a sent message,
+  context): an image, a video, a text file or a PDF in its dialog, as in a sent message,
   a file by path in the file viewer, an item in the Tracker. Where the Tracker
   cannot show the item (VS Code, a repository no open project reads, a tracker
   nobody signed in to) the chip opens its link in the browser
@@ -1144,8 +1190,8 @@ caret). There are no thumbnails above the input.
   (`MessageFilesDisplay`, compact) of tiles of one height, images as
   thumbnails and files as small pages: the name on up to two lines, then the
   type and the size when the part carries it, scrolled sideways when they
-  do not fit. A visible prose chip that opens a non-image file replaces its
-  tile. Images keep their thumbnails, and a citation clipped by collapse
+  do not fit. Images and videos keep their thumbnails. A visible prose chip
+  that opens another file replaces its tile, and a citation clipped by collapse
   leaves the file reachable from its tile.
 An Android image paste arrives from the input method rather than from a paste event, because
 a WebView declares no content types on its `EditorInfo` and the IME refuses the paste before
@@ -1246,13 +1292,15 @@ instead of text: refusing it would leave the agent nothing. `save`
 (shown as "Attach as is") attaches each document with `[name]` and holds its
 original bytes in the draft (`saveOnSend: 'reference'`), as a share from
 another app does; Send or Queue writes it where OpenCode runs and sends its
-path note, and Edit of a queued message gets the document back still held.
+path note. Edit restores the original for inline-sized documents. For a
+larger document Edit keeps the path note, so the queue never holds a large
+base64 copy.
 The desktop holds the bytes too, even for a document with its own path: a
 desktop app can run against an OpenCode on another machine, where that path
 does not exist. A converted file or image never reuses a name
 already in a `[name](path)` link in the draft, so a link's label cannot cite
-an unrelated attachment. A document over the 20 MB send limit
-(`MAX_ATTACHMENT_BYTES`) is refused by name before anything is read. No model
+an unrelated attachment. A document over the 100 MiB upload limit
+(`MAX_SAVED_ATTACHMENT_BYTES`) is refused by name before anything is read. No model
 check applies: the path note replaces the extraction for every model. A draft
 that changed while a document was read drops it, like any attachment read.
 `ask` posts one choice for the batch's documents in the large-paste
@@ -1935,6 +1983,18 @@ command can leave the queue untouched and delivery can take only part of it.
   that selection. The pick holds no slot, so two drafts sent at once can both
   land on a machine's last slot (known residual); agent-started Auto sessions
   reserve theirs on the machine.
+- In a project draft, the project name in the heading opens the picker.
+  The branch trigger sits below the heading. `input/ComposerDraftTitle.tsx`
+  keeps both controls with the composer and portals them into the same
+  column's `DraftWelcome` on compact surfaces. In Chats, the project picker
+  reads "No project" in the branch position. Keep the triggers above the
+  input when the heading is unavailable.
+  The desktop draft centers the editor between equal grid tracks. The upper
+  track reserves two heading lines for narrow columns, and the lower one
+  fades project starters in and out. Centering the whole stack would move
+  the editor on every switch between Chats and a project.
+  When a mobile browser pins the form outside normal flow, the welcome
+  area ends at the top of the form so the branch stays reachable.
 - `ui/DraftTargetSelectors.tsx` owns the controlled project/worktree picker
   state and registers its application shortcuts locally. The desktop project
   picker is a searchable popup: it ranks the current projects with
@@ -1943,7 +2003,7 @@ command can leave the queue untouched and delivery can take only part of it.
   through the existing project-change flow only on explicit activation.
   Filtering changes the result area beyond the anchored input without moving
   the search field. When less than 240px is left under the trigger and more
-  is above it, as in Mini Chat where the picker sits near the window's bottom,
+  is above it,
   the popup opens upward with the search field at its bottom, next to the
   trigger, and the results above it. The side is chosen once per open
   (`usePopupSideOnOpen`, `components/ui/popup-side.ts`) and never flips while
@@ -2196,9 +2256,17 @@ its submodules' links already read through it.
   and its link goes in at the caret when it arrives, or into the saved text of
   a draft no longer on screen (a picker that finished reading after a session
   switch). Picking an item again with its link already there writes nothing.
+  Text typed right after an inserted issue or PR link stays outside its URL: at
+  the end of a draft the link brings a space, and before other text the editor
+  adds one with the first typed character (`editor/linkEnd.ts`), so punctuation
+  keeps its spacing when nothing is typed. Typed punctuation stays against the
+  link until a word follows it directly, as in `.NET`; the space then goes
+  before the punctuation.
   A click on the chip opens the item in the Tracker; an extension's item goes
   back to its extension. A shared page opens its preview when ready and
-  shows its PIN or current status at the chip otherwise.
+  shows its PIN or current status at the chip otherwise. An attached page's
+  exact link sets the chip boundary in the editor, preview, queue and send.
+  A question typed against the chip belongs to the prompt even without a space.
 - The sent message draws the same chips where the links stand
   (`message/parts/referenceLinkChips.tsx`, from the message's context parts;
   in Markdown mode through `MarkdownLink`, by the link's `href`). A link names
@@ -3024,12 +3092,12 @@ and its search entry are hidden on mobile without changing the desktop preferenc
 
 The mobile "Return key sends" setting relabels the keycap with
 `enterkeyhint="send"` and makes it submit. In both Return modes a deferred Enter
-restores the real Shift only while a hardware keyboard is attached
+restores Shift when Ctrl or Cmd is held or a hardware keyboard is attached
 (`shouldPreserveDeferredEnterShift`): iOS autocapitalization reports a phantom
 Shift at sentence starts, so a soft-keyboard Send always submits and a soft
 Return never continues a list, while a hardware Shift+Enter still inserts a
 newline or continues the list. Alt/Option+Enter inserts a newline, and
-Ctrl/Cmd+Enter is unchanged.
+Ctrl/Cmd+Enter follows the send shortcut rules above.
 
 Comment fields use `components/comments/useCommentEnterSubmit.ts` for the same
 policy. Enter attaches on desktop; on mobile it follows "Return key sends".

@@ -133,11 +133,29 @@ describe('items as links in the composer text', () => {
 
     test('putting items back appends the links the text lacks', () => {
         expect(withMissingReferenceLinks('look https://relay.dev/p/abc', [issue, page]))
-            .toBe('look https://relay.dev/p/abc https://github.com/o/r/issues/7');
+            .toBe('look https://relay.dev/p/abc https://github.com/o/r/issues/7 ');
+        expect(withMissingReferenceLinks('look', [issue, page]))
+            .toBe('look https://github.com/o/r/issues/7 https://relay.dev/p/abc');
     });
 
     test('a page chip built before pages had their link falls back to its host and id', () => {
         expect(referenceTextLink({ ...page, link: undefined })).toBe('https://relay.dev/p/abc');
+    });
+
+    test('typing against an Ask agent chip keeps the page and the entire question', () => {
+        const opened = { ...page, link: undefined, receivedId: `rp_${'a'.repeat(32)}`, opened: true, title: 'Notes', contextText: 'Page body' };
+        const question = 'поможи відповісти коректно';
+        const text = referenceTextLink(opened) + question;
+        const pages = markSharedPages(referencesLinkedIn(text, [opened]));
+        const context = buildComposerContext({ inlineComments: [], synthetic: [], references: pages.map(toContextReference) });
+        const sent = withSharedPageMarkers(text, pages);
+        const marker = sent.match(/^\[Page [0-9a-f]{8}\]/)?.[0];
+        expect(sent).toBe(`${marker}${question}`);
+        expect(context.map((part) => part.text)).toEqual([`${marker}\nPage body`]);
+        expect(withSharedPageTitles(text, pages)).toBe(`Notes${question}`);
+        expect(withMissingReferenceLinks(text, pages)).toBe(text);
+        expect(referencesLinkedIn(question, pages)).toEqual([]);
+        expect(referencesLinkedIn(`${issue.url}8`, [issue])).toEqual([]);
     });
 
     test('the collapsed draft shows page titles in place of local links and keeps unrelated URLs', () => {

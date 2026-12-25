@@ -13,6 +13,7 @@ import {
     readChatDraft,
     readChatDraftClaimingFolderDraft,
     subscribeChatDraftDeletion,
+    workDraftIdOfComposerKey,
     writeChatDraft,
     type ChatDraftIdentity,
     type ChatDraftSnapshot,
@@ -41,6 +42,7 @@ export interface ComposerDraftControls {
     persistNow: (identity: ChatDraftIdentity | null, draft: string) => void;
     handoffDraft: (identity: ChatDraftIdentity | null, draft: string | null) => void;
     restoreDraft: (identity: ChatDraftIdentity | null, draft: string, confirmedMentions: Set<string>) => void;
+    updateAwayDraft: (target: ChatDraftIdentity, update: (text: string) => string) => void;
     migrateDraft: (from: ChatDraftIdentity | null, to: ChatDraftIdentity | null) => void;
     clearDraft: (identity: ChatDraftIdentity | null, sentText: string) => void;
 }
@@ -192,11 +194,15 @@ export function useComposerDraft(options: ComposerDraftOptions): ComposerDraftCo
         clearPending();
         skipNextPersistRef.current = true;
         confirmedMentionsRef.current = new Set();
-        const text = withMissingCitations(pending.text, pending.files.map((file) => ({ filename: attachmentBasename(file.filename) })));
+        const local = workDraftIdOfComposerKey(pending.target.sessionId)
+            ? input.getAttachedFiles(pending.target).filter((file) => file.saveOnSend && !file.dataUrl)
+            : [];
+        const text = withMissingCitations(pending.text, [...local, ...pending.files.map((file) => ({ filename: attachmentBasename(file.filename) }))]);
         setMessage(text);
         persistNow(pending.target, text);
-        input.clearAttachedFiles();
-        for (const file of pending.files) input.addRestoredAttachment(file);
+        if (local.length) input.setAttachedFiles(local, pending.target);
+        else input.clearAttachedFiles(pending.target);
+        for (const file of pending.files) input.addRestoredAttachment(file, pending.target);
         requestAnimationFrame(() => {
             const current = currentIdentityRef.current;
             if (current && getChatDraftIdentityKey(current) === getChatDraftIdentityKey(pending.target)) {
@@ -278,6 +284,15 @@ export function useComposerDraft(options: ComposerDraftOptions): ComposerDraftCo
         }
     }, [confirmedMentionsRef, setMessage, text]);
 
+    const updateAwayDraft = React.useCallback((target: ChatDraftIdentity, update: (text: string) => string) => {
+        const key = getChatDraftIdentityKey(target);
+        const { text: saved, confirmedMentions } = draftMemoryRef.current.get(key) ?? readChatDraft(target);
+        const next = update(saved);
+        draftMemoryRef.current.set(key, { text: next, confirmedMentions });
+        writeChatDraft(target, next, confirmedMentions);
+        lastPersistedRef.current.set(key, draftSignature(next, confirmedMentions));
+    }, []);
+
     const handoffDraft = React.useCallback((target: ChatDraftIdentity | null, draft: string | null) => {
         const targetKey = target ? getChatDraftIdentityKey(target) : null;
         if (targetKey && draft !== null) draftMemoryRef.current.set(targetKey, { text: draft, confirmedMentions: new Set() });
@@ -337,5 +352,5 @@ export function useComposerDraft(options: ComposerDraftOptions): ComposerDraftCo
         lastPersistedRef.current.set(key, draftSignature('', []));
     }, [confirmedMentionsRef, persistNow, setMessage, text]);
 
-    return { persistNow, handoffDraft, restoreDraft, migrateDraft, clearDraft };
+    return { persistNow, handoffDraft, restoreDraft, updateAwayDraft, migrateDraft, clearDraft };
 }

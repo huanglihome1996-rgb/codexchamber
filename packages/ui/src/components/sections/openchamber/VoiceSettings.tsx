@@ -28,12 +28,14 @@ import { runtimeFetch } from '@/lib/runtime-fetch';
 import { useI18n } from '@/lib/i18n';
 import { useCustomServerAddress } from '@/hooks/useCustomServerAddress';
 import { localSpeechControls, useLocalTTS } from '@/hooks/useLocalTTS';
+import { reportReadingFailed } from '@/hooks/useMessageTTS';
 import { disposePreviewAudio } from './voicePreviewAudio';
 import { TranscriptionPromptField } from './TranscriptionPromptField';
 import { TranscriptCorrectionRow } from './TranscriptCorrectionRow';
 import { CompatibleVoiceField, VOICE_TEXT_INPUT_CLASS } from './CompatibleVoiceField';
 import { CompatibleKeyProviderField, SttKeyProviderField } from './KeyProviderField';
 import { VoiceApiKeyField } from './VoiceApiKeyField';
+import { OpenAIPlaybackFields } from './OpenAIPlaybackFields';
 import { LocalSttFields } from './LocalSttFields';
 import { useLocalSttModels } from '@/hooks/useLocalSttModels';
 import { OpenCodeModelField, OpenCodeVoiceField } from './OpenCodeVoiceFields';
@@ -99,7 +101,7 @@ export const VoiceSettings: React.FC = () => {
     const ttsFollowTextLanguage = useConfigStore((state) => state.ttsFollowTextLanguage);
     const setTtsFollowTextLanguage = useConfigStore((state) => state.setTtsFollowTextLanguage);
     const setLocalTtsVoiceId = useConfigStore((state) => state.setLocalTtsVoiceId);
-    const { speak: speakLocalTts, stop: stopLocalTts, isPlaying: isLocalTtsPlaying, error: localTtsError } = useLocalTTS();
+    const { speak: speakLocalTts, stop: stopLocalTts, unlockAudio: unlockLocalAudio, isPlaying: isLocalTtsPlaying, error: localTtsError } = useLocalTTS();
     const previewRef = useRef<ReturnType<typeof startFocusedReading> | null>(null);
     const beginPreview = useCallback((stopPlayback: () => void) => {
         const preview = startFocusedReading('voice-settings-preview', () => {
@@ -113,10 +115,7 @@ export const VoiceSettings: React.FC = () => {
 
     const [previewLanguage, setPreviewLanguage] = useState('');
     const previewLocalVoice = useCallback((option = selectedVoice, language = '') => {
-        if (isLocalTtsPlaying && previewLanguage === language) {
-            previewRef.current?.stop();
-            return;
-        }
+        if (isLocalTtsPlaying && previewLanguage === language) return previewRef.current?.stop();
         const preview = beginPreview(stopLocalTts);
         setPreviewLanguage(language);
         const model = option?.modelId ?? localTtsModelId;
@@ -125,6 +124,7 @@ export const VoiceSettings: React.FC = () => {
         const sample = model === 'holos-uk-v1'
             ? holosPreview(speakerId)
             : previews.get(language) ?? option?.sample ?? t('settings.voice.page.preview.voiceLine', { voiceName });
+        unlockLocalAudio();
         void speakLocalTts(sample, {
             model, speakerId,
             ...localSpeechControls(useConfigStore.getState()),
@@ -132,7 +132,7 @@ export const VoiceSettings: React.FC = () => {
             onEnd: preview.finish,
             onError: preview.finish,
         });
-    }, [isLocalTtsPlaying, previewLanguage, localTtsModelId, localTtsVoiceId, selectedVoice, speakLocalTts, stopLocalTts, beginPreview, t]);
+    }, [isLocalTtsPlaying, previewLanguage, localTtsModelId, localTtsVoiceId, selectedVoice, speakLocalTts, stopLocalTts, unlockLocalAudio, beginPreview, t]);
     const browserVoice = useConfigStore((state) => state.browserVoice);
     const setBrowserVoice = useConfigStore((state) => state.setBrowserVoice);
     const opencodeTtsModel = useConfigStore((state) => state.opencodeTtsModel);
@@ -337,8 +337,8 @@ export const VoiceSettings: React.FC = () => {
                 signal: controller.signal,
             });
             if (!response.ok) {
-                const failure = z.object({ error: z.string() }).safeParse(await response.json().catch(() => null));
-                throw new Error(failure.data?.error ?? 'Preview failed');
+                const { data } = z.object({ error: z.string(), reasonCode: z.string().optional() }).safeParse(await response.json().catch(() => null));
+                throw new Error(data?.reasonCode === 'provider_response_unreadable' ? t('settings.voice.opencode.unreadableResponse', { model: String(body.model) }) : data?.error ?? 'Preview failed');
             }
             const blob = await response.blob();
             if (controller.signal.aborted) return;
@@ -369,7 +369,7 @@ export const VoiceSettings: React.FC = () => {
             finish();
             if (current) onFailed?.(error instanceof Error ? error.message : String(error));
         }
-    }, [beginPreview]);
+    }, [beginPreview, t]);
 
     const previewVoice = useCallback((voice = sayVoice, language = '') => {
         if (isPreviewPlaying && previewLanguage === language) {
@@ -393,7 +393,7 @@ export const VoiceSettings: React.FC = () => {
             text: t('settings.voice.page.preview.voiceLine', { voiceName: openaiVoice }),
             voice: openaiVoice,
             speed: speechRate,
-        }, setIsOpenAIPreviewPlaying);
+        }, setIsOpenAIPreviewPlaying, reportReadingFailed);
     }, [isOpenAIPreviewPlaying, playAudioPreview, openaiVoice, speechRate, t]);
 
     const previewCompatibleVoice = useCallback(() => {
@@ -411,7 +411,7 @@ export const VoiceSettings: React.FC = () => {
             baseURL: openaiCompatibleUrl,
             endpointPath: openaiCompatibleTtsEndpointPath || undefined,
             keyProvider: openaiCompatibleKeyProvider,
-        }, setIsCompatiblePreviewPlaying);
+        }, setIsCompatiblePreviewPlaying, reportReadingFailed);
     }, [isCompatiblePreviewPlaying, playAudioPreview, openaiCompatibleUrl, openaiCompatibleVoice, openaiCompatibleTtsModel, openaiCompatibleTtsEndpointPath, openaiCompatibleKeyProvider, approveAddress, speechRate, t]);
 
     const previewIcon = (playing: boolean) => (playing ? <Icon name="stop" className="w-3.5 h-3.5" /> : <Icon name="play" className="w-3.5 h-3.5" />);
@@ -548,6 +548,7 @@ export const VoiceSettings: React.FC = () => {
             )}
         </>
     );
+    const localPreviewError = voiceProvider === 'local' && localTtsError && <p className="typography-meta text-[var(--status-error)]">{localTtsError}</p>;
     const heading = tab === 'recognition' ? t('settings.voice.page.section.speechRecognition') : t('settings.voice.page.assistant');
     return (
         <div className="@container">
@@ -578,7 +579,7 @@ export const VoiceSettings: React.FC = () => {
                         <VoiceCard icon="volume-up" settingsItem="voice.preferences" title={t('settings.voice.page.assistant')}
                             provider={outputProvider} open={() => setTab('speech')}>
                             {voiceField}
-                            {voiceProvider === 'local' && localTtsError && <p className="typography-meta text-[var(--status-error)]">{localTtsError}</p>}
+                            {localPreviewError}
                             <div className="grid grid-cols-[minmax(0,max-content)_minmax(3rem,1fr)_3rem]">
                                 <SpeechControl label={t('settings.voice.page.field.speechRate')} value={speechRate} setValue={setSpeechRate} suffix="×" />
                                 <SpeechControl label={t('settings.voice.page.field.speechPitch')} value={speechPitch} setValue={setSpeechPitch} />
@@ -772,22 +773,7 @@ export const VoiceSettings: React.FC = () => {
                         <p className={SETTINGS_HELPER_CLASS}>{t('settings.voice.page.enterpriseMode')}</p>
                     )}
 
-                    {voiceProvider === 'openai' && (
-                        <SettingsStackedField
-                            label={(
-                                <span className={cn(!isOpenAIAvailable && 'text-[var(--status-error)]')}>
-                                    {t('settings.voice.page.field.apiKey')}
-                                </span>
-                            )}
-                            description={isOpenAIAvailable && !hasOpenaiApiKey
-                                ? t('settings.voice.page.field.apiKeyHintUsingConfig')
-                                : !isOpenAIAvailable
-                                    ? t('settings.voice.page.field.apiKeyHintRequired')
-                                    : t('settings.voice.page.field.apiKeyHintProvide')}
-                        >
-                            <VoiceApiKeyField kind="openai" />
-                        </SettingsStackedField>
-                    )}
+                    {voiceProvider === 'openai' && <OpenAIPlaybackFields isAvailable={isOpenAIAvailable} hasKey={hasOpenaiApiKey} />}
 
                     {voiceProvider === 'openai-compatible' && (
                         <div className="space-y-3">
@@ -874,6 +860,7 @@ export const VoiceSettings: React.FC = () => {
                     {voiceProvider === 'opencode' || voiceProvider === 'openai-compatible' ? voiceField : (
                         <SettingsFieldRow label={t('settings.voice.page.field.voice')}>{voiceField}</SettingsFieldRow>
                     )}
+                    {localPreviewError}
                     <SettingsFieldRow label={t('settings.voice.page.field.ttsInputMode')}>
                         <SettingsChipGroup
                             value={ttsInputMode}

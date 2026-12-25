@@ -6,6 +6,7 @@ import { getRegisteredRuntimeAPIs } from '@/contexts/runtimeAPIRegistry';
 import { setStoredMobileKeyboardMode } from '@/lib/mobileKeyboardMode';
 import { runtimeFetch } from '@/lib/runtime-fetch';
 import { dispatchSettingsSynced } from '@/lib/settingsSynced';
+import { writeLastDirectory } from '@/lib/lastDirectory';
 import { isCapacitorApp } from '@/lib/platform';
 import { getRuntimeKey, subscribeRuntimeEndpointChanged, subscribeRuntimeEndpointWillChange } from '@/lib/runtime-switch';
 import { useSessionDisplayStore } from '@/stores/useSessionDisplayStore';
@@ -15,6 +16,7 @@ import {
   MIRRORED_KEYS,
   SETTINGS_KEYS,
 } from '@/lib/settings/registry';
+import { markHostSettingsApplied } from '@/lib/settings/appliedHostSettings';
 import {
   extractWritableSettingsFields,
   isSameSettingValue,
@@ -102,7 +104,7 @@ const persistToLocalStorage = (settings: DesktopSettings) => {
   }
 
   persistRuntimeSettingsMirror(settings, getRuntimeKey());
-  setOrRemoveLocalStorage('lastDirectory', settings.lastDirectory || null);
+  writeLastDirectory(localStorage, settings.lastDirectory || null);
   if (settings.homeDirectory) {
     localStorage.setItem('homeDirectory', settings.homeDirectory);
     applyPersistedHomeDirectoryToWindow(settings.homeDirectory);
@@ -331,6 +333,7 @@ const applyServerSettings = (settings: DesktopSettings, source?: 'read'): void =
   _applyingServerSettings = true;
   try {
     applySettingsToStores(settings, source);
+    markHostSettingsApplied();
   } finally {
     _applyingServerSettings = false;
   }

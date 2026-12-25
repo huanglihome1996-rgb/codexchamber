@@ -15,7 +15,9 @@ import { captureRuntimeInstance, getRuntimeKey } from '@/lib/runtime-switch';
 import { openExternalUrl } from '@/lib/url';
 import { cn } from '@/lib/utils';
 import { locationOf, machinePathOf } from '@/lib/locations/location';
-import { useNodesStore } from '@/lib/locations/nodes-store';
+import { noteMachineIcon, useNodesStore } from '@/lib/locations/nodes-store';
+import { MachineIconPicker } from './MachineIconPicker';
+import { machineGlyphs } from '@/lib/locations/machine-icons';
 import { normalizePath } from '@/lib/pathNormalization';
 import { useProjectsStore } from '@/stores/useProjectsStore';
 import { matchSidebarHubProject } from '@/components/session/sidebar/list/machineProjects';
@@ -70,6 +72,7 @@ interface MachineRowProps {
 export function MachineRow({ machine, controls = [], listedOnOtherServer, onChange, onSetUpAccount, onPairAgain, accountWindow, accountLink, account, accountPending = false }: MachineRowProps) {
   const { t } = useI18n();
   const { isMobile } = useDeviceInfo();
+  const addressLabelId = React.useId();
   const [dialog, setDialog] = React.useState<'rename' | 'remove' | 'remove-connection' | 'slots' | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [name, setName] = React.useState('');
@@ -224,7 +227,17 @@ export function MachineRow({ machine, controls = [], listedOnOtherServer, onChan
       <div className="flex items-start gap-2">
         <div className="min-w-0 flex-1 space-y-0.5">
           <div className="flex min-h-7 min-w-0 items-center gap-1.5">
-            <Icon name="server" className="size-4 shrink-0 text-muted-foreground" />
+            {hub && online ? (
+              <MachineIconPicker value={node?.icon ?? hub.icon ?? 'server'} disabled={busy} onSelect={icon => void run(async () => {
+                const current = captureRuntimeInstance();
+                await updateMachine(hub.id, { icon });
+                if (current()) noteMachineIcon(hub.id, hub.serverId, icon);
+                return previous => {
+                  if (previous?.serverId !== hub.serverId) return previous;
+                  return { ...previous, icon };
+                };
+              })} />
+            ) : <Icon name={machineGlyphs[node?.icon ?? machine?.icon ?? 'server']} className="size-4 shrink-0 text-muted-foreground" />}
             <span dir="auto" className="truncate typography-ui-label font-medium" title={displayName}>{displayName}</span>
             <span className={cn('size-1.5 shrink-0 rounded-full', reachDot[reach])} title={reachText} role="img" aria-label={reachText} />
             {currentWindow && <span className="shrink-0 typography-micro text-muted-foreground">{t('desktopHostSwitcher.header.current')}</span>}
@@ -276,10 +289,15 @@ export function MachineRow({ machine, controls = [], listedOnOtherServer, onChan
                 </DropdownMenuSub>
               )
             )}
-            {controls.map((entry) => (
+            {controls.map((entry, index) => (
               <React.Fragment key={entry.address}>
-                {controls.length > 1 && <DropdownMenuLabel dir="ltr" className="truncate typography-micro text-muted-foreground">{entry.address}</DropdownMenuLabel>}
-                <DropdownMenuItem onClick={entry.switchTo}>{t('settings.machines.window.switch')}</DropdownMenuItem>
+                {controls.length > 1 && (
+                  <DropdownMenuLabel id={`${addressLabelId}-${index}`} dir="ltr" className="flex min-w-0 items-center gap-2 typography-micro text-muted-foreground">
+                    <span className="min-w-0 truncate" title={entry.address}>{entry.address}</span>
+                    {entry.isCurrent && <span dir="auto" className="shrink-0 text-foreground">{' '}{t('desktopHostSwitcher.header.current')}</span>}
+                  </DropdownMenuLabel>
+                )}
+                <DropdownMenuItem onClick={entry.switchTo} aria-describedby={controls.length > 1 ? `${addressLabelId}-${index}` : undefined}>{t('settings.machines.window.switch')}</DropdownMenuItem>
                 <DropdownMenuItem onClick={entry.openWindow}>{t('settings.machines.open')}</DropdownMenuItem>
                 {entry.connection && (
                   <DropdownMenuItem onClick={entry.connection.toggle}>

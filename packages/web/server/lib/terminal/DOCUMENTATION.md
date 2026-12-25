@@ -48,7 +48,7 @@ The runtime also exposes `listTerminals({ directory })` and `readTerminal(sessio
 - A delete that arrives while create is still pending leaves a cancellation tombstone. When the PTY arrives, the runtime terminates it immediately, never inserts the session into the live map, and returns a create error while the delete still succeeds.
 - POSIX close uses SIGTERM with bounded SIGKILL escalation. Windows node-pty uses ConPTY teardown for both close and force-kill. Force-kill and idle cleanup terminate process groups immediately where supported. Idle cleanup skips a running agent action run: it ends when the agent stops it, its session is archived or deleted, or the server stops. Removal explicitly sends a fatal scoped closure and evicts client projections even when a PTY backend fails to emit `onExit`; attached terminals are not considered idle.
 - Shutdown is single-flight, rejects new creates, cancels pending creates, and waits for pending creates and restarts before clearing live sessions. A PTY that arrives during shutdown follows the same cancellation cleanup as a pending create that was explicitly closed.
-- On POSIX, shutdown disconnects input and gives terminal workloads a shared 20-second SIGTERM grace. Process-table snapshots retain descendant ownership across shell exit and separate job-control groups; PID start times guard against reused PIDs. Linux reads `/proc` directly so minimal containers do not need `ps`. Shells remain open until the workloads exit, then receive SIGHUP. An exec'ed server receives SIGTERM and the full grace even though it occupies the shell PID. Remaining processes receive SIGKILL at the deadline. A process-table failure warns and forces known owned processes closed. Windows retains ConPTY-owned teardown because it has no POSIX signal protocol.
+- On POSIX, shutdown disconnects input and gives terminal workloads a shared 20-second SIGTERM grace. Process-table snapshots retain descendant ownership across shell exit and separate job-control groups; PID start times guard against reused PIDs. Linux reads `/proc` directly so minimal containers do not need `ps`. Shells remain open until the workloads exit, then receive SIGHUP. An exec'ed server receives SIGTERM and the full grace even though it occupies the shell PID. Remaining processes receive SIGKILL at the deadline. In the Docker image the grace is 4 seconds: Docker kills the container 10 seconds after the stop signal, and OpenCode stops after the terminals and can need 5 seconds itself. A process-table failure warns and forces known owned processes closed. Windows retains ConPTY-owned teardown because it has no POSIX signal protocol.
 
 ## TypeScript boundaries
 
@@ -141,6 +141,16 @@ A 512 KiB history is a 450 to 620 KiB JSON frame and gzips to 45 to 155 KiB in a
 ### Why a failed terminal upgrade is logged and not answered
 
 `handleUpgrade` throws only after it has taken the socket: the handshake may already have written its `101`, either because the same socket was upgraded twice or because the connection callback threw. The connection is no longer HTTP then, so a status line would append an HTTP response to a switched-protocol socket. The handler logs the failure and destroys the socket.
+
+### Why musl needs a local node-pty build
+
+The Linux prebuild in node-pty 1.2.0-beta.19 targets glibc. On Alpine with
+gcompat, importing it can succeed and spawning a shell can crash the server.
+Before importing node-pty on musl, load a local Release or Debug binding in
+the same order as node-pty. Resolve the package first: a bare subpath can
+find a working binding in an ancestor's copy while the nearer package still
+uses its prebuild. A file check alone would let a broken build fall through
+to the prebuild. A failed check returns a terminal creation error.
 
 ### Why older Bun uses node-pty
 

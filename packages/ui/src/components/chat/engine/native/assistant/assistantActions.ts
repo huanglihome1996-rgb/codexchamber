@@ -159,7 +159,7 @@ export function createAssistantActions({ contentRef, textRef, copyMessage, copyT
         else {
             const text = flattenAssistantTextParts(input.parts);
             if (!text.trim()) return;
-            void env.playTTS(messageId, text, undefined, (token) => { readingToken = token; });
+            void env.playTTS(messageId, text, { fromUserGesture: true }, (token) => { readingToken = token; });
         }
     }
 
@@ -179,7 +179,7 @@ export function createAssistantActions({ contentRef, textRef, copyMessage, copyT
             effectiveReviewTransferDirection: !context.device.isMobile && !env.isVSCode ? row.reviewTransferDirection ?? null : null }, t);
         const image = assistantImageActions({ messageId, messageContentRef: contentRef, messageTextContentRef: textRef, assistantTextParts: input.parts,
             earlierAssistantText: row.turnGroupingContext?.earlierAssistantText }, { t, theme: context.assistant?.theme, vscode: env.vscode, sliced: Boolean(row.slice),
-            imageExportTarget: env.imageExportTarget });
+            imageExportTarget: env.imageExportTarget, inlineWidgets: context.assistant?.inlineWidgets });
         const onCopyLink = copyMessageLinkAction(sessionId, messageId, t);
         const onCopyFooter = row.turnGroupingContext?.earlierAssistantText ? copyTurn : copyMessage;
         const turnId = row.turnGroupingContext?.turnId;
@@ -224,7 +224,9 @@ export function createAssistantActions({ contentRef, textRef, copyMessage, copyT
             },
             canAsk: canUseProjectPlanActions && Boolean(turnId), canMultiRun: canUseProjectPlanActions,
             ask: () => {
-                const session = useGlobalSessionsStore.getState().activeSessions.find(({ id }) => id === sessionId);
+                const store = useGlobalSessionsStore.getState();
+                const session = store.activeSessions.find(({ id }) => id === sessionId)
+                    ?? store.entityById.get(sessionId);
                 if (!session || !turnId) return;
                 const identity = getMultiRunIdentity(session);
                 if (identity) useUIStore.getState().setRunOverviewKey(identity.key);

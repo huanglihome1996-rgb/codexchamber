@@ -245,8 +245,12 @@ describe('settings helpers', () => {
         work: ['in-work'],
         exclude: {
           states: ['running', 'running', 'unknown', 42], activity: 'stalled',
-          work: ['done'], pins: [' list ', 'list'], kinds: ['scheduled'], links: ['plan'],
-          projectIds: ['p1'], folders: ['f1'], text: [' noise ', 'noise'],
+          work: ['done', 'in-work', 'done', 'unknown', null],
+          pins: [' list ', 'list', '', 42, 'x'.repeat(65)],
+          kinds: ['scheduled', 'lead', 'scheduled', 'unknown', false],
+          links: ['plan', 'pr', 'plan', 'unknown', {}],
+          projectIds: [' p1 ', 'p1', '', 42, 'x'.repeat(4097)],
+          folders: [' f1 ', 'f1', '', null, 'x'.repeat(65)], text: [' noise ', 'noise'],
           exclude: { states: ['unread'] },
         },
       },
@@ -255,8 +259,8 @@ describe('settings helpers', () => {
     const reloaded = helpers.formatSettingsResponse(JSON.parse(JSON.stringify(saved)));
     expect(reloaded.sidebarSections[0].filter).toEqual({
       work: ['in-work'],
-      exclude: { states: ['running'], activity: 'stalled', work: ['done'], pins: ['list'], kinds: ['scheduled'],
-        links: ['plan'], projectIds: ['p1'], folders: ['f1'], text: ['noise'] },
+      exclude: { states: ['running'], activity: 'stalled', work: ['done', 'in-work'], pins: ['list'], kinds: ['scheduled', 'lead'],
+        links: ['plan', 'pr'], projectIds: ['p1'], folders: ['f1'], text: ['noise'] },
     });
     const updated = helpers.mergePersistedSettings(saved, helpers.sanitizeSettingsUpdate({ sidebarShowChatsSection: false }));
     expect(helpers.formatSettingsResponse(updated).sidebarSections).toEqual(reloaded.sidebarSections);
@@ -265,7 +269,21 @@ describe('settings helpers', () => {
       expect(clean.sidebarSections[0].filter.states).toEqual(['unread']);
       expect(clean.sidebarSections[0].filter.exclude).toBeUndefined();
     }
+    const invalidLists = { states: null, work: 'done', pins: 42, kinds: {}, links: false, projectIds: 'p1', folders: null };
+    const clean = helpers.sanitizeSettingsUpdate({ sidebarSections: [{
+      kind: 'custom', id: 'invalid', name: 'Invalid', filter: { ...invalidLists, exclude: invalidLists },
+    }] });
+    const emptyLists = { states: [], work: [], pins: [], kinds: [], links: [], projectIds: [], folders: [] };
+    expect(clean.sidebarSections[0].filter).toEqual({ ...emptyLists, exclude: emptyLists });
   });
+  it('keeps the sidebar section state for a reply that waits for the reader, included and excluded', () => {
+    const helpers = createTestHelpers();
+    const filter = { states: ['waiting-on-you'], exclude: { states: ['waiting-on-you'] } };
+    const saved = helpers.mergePersistedSettings({}, helpers.sanitizeSettingsUpdate({ sidebarSections: [{ kind: 'custom', id: 'w', name: 'W', filter }] }));
+    const reloaded = helpers.formatSettingsResponse(JSON.parse(JSON.stringify(saved)));
+    expect(reloaded.sidebarSections[0].filter).toEqual(filter);
+  });
+
   it('round-trips telemetry opt-in with the hidden list and preserves it across unrelated writes', () => {
     const helpers = createTestHelpers();
     const legacy = helpers.sanitizeSettingsUpdate({ workStatusHiddenSections: [] });
@@ -1215,6 +1233,7 @@ describe('settings registry gate', () => {
   // registry exists to end.
   const validValues = {
     nodeAgentSlots: 4,
+    nodeIcon: 'laptop',
     autoIncludesLocal: false,
     nodeProjectsRoot: '~/projects',
     themeId: 'openchamber-dark', locale: 'zh-CN', useSystemTheme: true, themeVariant: 'dark', lightThemeId: 'openchamber-light', darkThemeId: 'openchamber-dark',
@@ -1245,7 +1264,7 @@ describe('settings registry gate', () => {
     codeBlockLineWrap: true, tableCellWrap: true, copyMessagesAsPlainText: true, imageExportTarget: 'both', showTurnChangedFiles: true, mcpSwitchRuntimeOnly: true, keepEarlierReplies: true, keepStepNotes: true, expandAllSteps: true, toolJsonViewMode: 'raw',
     timeFormatPreference: '24h', weekStartPreference: 'monday', messageStreamTransport: 'ws', diffLayoutPreference: 'inline', diffWrapLines: true, diffHideWhitespace: true, referencePreviewNewestFirst: true, referencePreviewCollapseDescription: false,
     gitChangesViewMode: 'tree', gitChangesViewModeExplicit: true, gitmojiEnabled: true, defaultFileViewerPreview: true, directoryShowHidden: true, filesViewShowGitignored: true,
-    fileEditorKeymap: 'vim', fileEditorVimMappings: 'inoremap jk <Esc>', autoSaveEnabled: true, fileEditorWrapLines: false, confirmFileTreeMove: false, layoutAnimations: false, sidebarEdgePeekEnabled: false, openLinksInBrowserPanel: true, liveBrowserTabLimit: 8, agentBrowserSharesLogins: true, openTrackerLinksOnBoard: true, fileTreeSide: 'left', autoCreateWorktree: true, sessionTabsEnabled: true, sessionTabsPerWorkspace: true,
+    fileEditorKeymap: 'vim', fileEditorVimMappings: 'inoremap jk <Esc>', autoSaveEnabled: true, fileEditorWrapLines: false, fileEditorLineBlame: true, confirmFileTreeMove: false, layoutAnimations: false, sidebarEdgePeekEnabled: false, openLinksInBrowserPanel: true, liveBrowserTabLimit: 8, agentBrowserSharesLogins: true, openTrackerLinksOnBoard: true, fileTreeSide: 'left', autoCreateWorktree: true, sessionTabsEnabled: true, sessionTabsPerWorkspace: true,
     allowPromptingSubagentSessions: true, inputSpellcheckEnabled: true, enterToSend: true, enterToSendConfigured: true, mobileReturnKeySends: true,
     largeTextPasteBehavior: 'attach', documentAttachBehavior: 'save', attachmentSaveMode: 'all', snippetPickerEnabled: false, keepModelOnAgentSwitch: true, followUpBehavior: 'steer', queueModeEnabled: true, inputHistoryScope: 'global', inputHistoryLimit: 40,
     draftStarters: [{ type: 'command', name: 'plan-feature' }], draftStartersVisible: true, draftStartersCraftGoalAdded: true, draftStartersScheduleTaskAdded: true,

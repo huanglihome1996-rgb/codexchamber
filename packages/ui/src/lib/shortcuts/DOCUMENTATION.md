@@ -15,6 +15,7 @@ Commands that also have a palette entry share one function with that entry (`lib
 These commands are a web and desktop feature, and each runtime's root sets the boundary:
 
 - Web and desktop (Electron) mount `MainLayout`, so the palette handlers and the Shortcuts settings page both exist.
+- The separate Tools window mounts `ContextWindowLayout`, which registers only `usePanelPaletteShortcuts` from the same file: `find_in_files`, `show_context_usage`, `open_notes` and `open_todos`. The other palette commands open screens only the main window has, so registering the whole `usePaletteShortcuts` there would take keys and show nothing.
 - VS Code mounts `VSCodeApp` and `VSCodeLayout` and never imports `MainLayout` or `CommandPalette`, so the hook and `paletteCommands.ts` stay out of that bundle and the Shortcuts page is unavailable. `SessionSidebar` is shared, and its display handlers decline in VS Code.
 - Hosted mobile and Capacitor mount `MobileApp` through `renderMobileApp`, with no `MainLayout` and no Shortcuts page. Their `SessionSidebar` registers its handlers, and the palette commands do not exist there.
 
@@ -54,6 +55,10 @@ The settings recorder captures up to two chords with at most three simultaneous 
 Find by key on the Shortcuts page records chords the same way, with Backspace as a recordable key so `mod+k backspace` and `mod+backspace` can be found. Its clear control and an unmodified Escape empty the filter. A sequence row also matches its second key pressed with the leader's modifiers still held, as dispatch does, and a digit-prefix row matches its prefix plus a digit that action accepts (`shortcutMatchesRecordedCombo`). While the field records and holds focus it suspends the shared registry; blur, leaving the mode and unmount release it.
 
 `add_selection_to_chat` is contextual. A visible text-selection toolbar publishes its Add to chat and dismiss actions, suspends the shared application registry, and clears both synchronously when hidden or unmounted. The main application route also gates directly on active toolbar ownership before global dispatch, so unrelated shortcuts cannot escape the scoped interaction even if runtime bundling isolates registry state. The newest visible toolbar owns a dedicated scoped dispatcher; it ignores IME composition, stops IME Escape before the global Escape route without preventing its native default, handles non-IME Escape and the configured Add to chat binding (including a two-chord binding), and lets native input continue for unrelated keys. Without a toolbar, the application handler captures focused CodeMirror, text-control, or DOM selections outside the composer. If no usable selection remains, it returns `false` without moving focus so the chord can instead become a configured sequence leader. The Electron menu action still focuses the composer with no selection. Opening, closing, or replacing a toolbar invalidates any pending scoped or global prefix.
+
+### Why an unidentified key uses the physical code
+
+Chromium on Linux can report `Unidentified` for Ctrl+backtick while still sending `Backquote` as the code. Recording and matching use the same physical key mapping in that case. A stored `mod+unidentified` has lost the physical code, so the user must record it again.
 
 # Native menu shortcuts
 

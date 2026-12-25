@@ -257,10 +257,18 @@ wherever the pointer is, and while it is held at the editor's top or bottom
 edge, or past it, the editor scrolls and the range follows. The click that
 ends a drag lands on whatever the pointer ended over, so each view's
 click-outside handler skips it (`isDragReleaseClick`) and the range stays.
+The drag ends on `pointerup` or the left button's `mouseup`, whichever comes first after the
+press: a touch tap sends its `mousedown` only after `pointerup`, and the
+comment field stays closed until the drag ends.
+
+`FilesView` keeps unfinished line, whole-file and selected-code comments per
+file until Attach or Cancel, also after the view closes. Lifetime and chat
+scoping are described in [comments](../comments/DOCUMENTATION.md).
 
 A text selection in the `FilesView` editor gets a Comment action from
 `comments/useCodeSelectionComment.tsx`: `useFileComments` passes the Files
-view's visibility as the scope that closes the action when it changes.
+view's visibility as the scope that closes the action when it changes, and no
+path while the view is hidden, so a waiting comment does not reopen over it.
 `useFileEditorExtensions` adds the stable extension to the editor, so a scope
 change does not reconfigure the editor.
 
@@ -323,9 +331,12 @@ A Changes tab opened without a scope (the context rail, multirun) stores
 `diffScope: null`, and `DiffView` opens it on Branch whenever the Branch scope
 is offered, else on the working tree. The Branch scope is offered whenever the
 checked-out branch has a comparison base (chosen, the open pull request's, the
-one it was created from, or the default branch; never the branch itself), so a
-repository without a remote gets it from the reflog and the default branch
-does not get it at all. The default follows the branch until the person picks a scope,
+one it was created from, or the default branch; automatic bases are never the
+branch itself or its own remote-tracking copy, while an explicit choice may
+name that copy), so a repository without a remote gets it from the reflog and
+the default branch does not get it at all. A tab whose stored scope is Branch
+also offers it while another ref can be chosen by hand, including the branch's
+own remote-tracking copy. The default follows the branch until the person picks a scope,
 which is persisted on the tab; coercing a default Branch view back to the
 working tree is not persisted either. Such a tab starts on Branch and shows
 the base being resolved until the base is known; it moves to the working tree
@@ -336,7 +347,10 @@ view take the same base for a new pull request, for updates and for the
 target Re-integrate commits starts on (`useBranchPullRequestBase`): a base
 chosen for the branch, its open pull request's target, or the parent the
 server recorded or detected (a lower layer of a stack, the branch a restack
-landed on), and the worktree's own guess only when none of those answers. The Git view,
+landed on), and the worktree's own guess only when none of those answers. A
+chosen base naming the branch itself, such as its own remote-tracking copy,
+is skipped when choosing a pull request target, so the open pull request's
+target or detected parent still wins. The Git view,
 Changes, mobile Changes and Walkthrough each ask for the branch's pull request
 themselves (`hooks/useBranchPullRequestRequest.ts`) while shown: the base
 prefers its target, and the Git header's pull request chip reads the same
@@ -444,8 +458,9 @@ Changes and the walkthrough search their whole changeset from one bar
 (`diffFind/`). Cmd/Ctrl+F opens it through the `find_in_file` registration,
 which declines while the surface is hidden, while another surface's text field
 holds focus, and for a key pressed inside another element marked
-`data-find-surface` (Files carries it too); Files, the Markdown preview and the
-chat composer then keep the key. A Cmd/Ctrl-click on a word opens the bar on
+`data-find-surface` (Files carries it too) or anywhere in another context panel,
+whose tabs and header sit outside its surface; Files, the Markdown preview and
+the chat composer then keep the key, whichever registered first. A Cmd/Ctrl-click on a word opens the bar on
 that word and lands on the next occurrence after the clicked one, told apart by
 side, since a deletion and an addition row can share a line number and offset.
 
@@ -601,9 +616,14 @@ re-renders every row.
 The Files editor's row (`renderFileToolbar`, an `ActionToolbar`) has the actions
 the open file's type allows, the same in every mode. The row itself keeps save
 state, the mode toggle (and HTML annotation), find and comment on the file;
-go to line, symbols, line wrap, read aloud, the file's own actions
-(open in app, copy contents, copy path, download) and auto-save live in "More
-actions". With every action on the row it ran to a dozen icons, most of them
+go to line, symbols, line wrap, read aloud, the exports and auto-save live in
+"More actions". The menu has two parts separated by a line: what depends on the
+file's type (go to line, symbols, line wrap, read aloud, the exports, auto
+save), then what every file has (open in desktop app, reveal in the file
+manager, copy path, copy file contents, save file, rename, delete).
+Rename and delete open the same dialogs as the file tree, because a file the
+tree does not list, such as a gitignored one, has only this menu. With every
+action on the row it ran to a dozen icons, most of them
 rarely used (maintainer, 2026-10-28). A tool the current mode cannot run opens
 the source editor first: go to line from a preview switches to the editor and
 opens the field there. Find in a Markdown preview searches the preview. A
@@ -1012,6 +1032,14 @@ sessions it owns; a deleted space's folder; the Other group's own folders), and
 group picked while browsing does not carry into it. Group counts during a
 search come from the search, and are absent without an exact total. The phone
 keeps its group chips while searching, for the same narrowing.
+
+### Why group counts keep their owner lookup between answers
+
+Every search answer brings a new count map. `archive/bucketCounts.ts` builds
+the folder-to-project lookup from all sessions, projects and worktrees once,
+on the first match it has to place, and keeps it while those stay the same.
+An empty answer is zero in every group without that scan; an answer without an
+exact total is unknown, not zero.
 
 ### Why the group column narrows a search and not a filter in the field
 
